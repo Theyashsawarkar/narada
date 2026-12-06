@@ -308,9 +308,14 @@ func HTTPClient(ctx context.Context, clientPath string, store TokenStore, accoun
 	if err != nil {
 		return nil, err
 	}
+	// no limit on a whole request (a 25 MB upload on a slow link takes
+	// minutes): Google must start answering within 90 s, and raw() gives
+	// each call a deadline that grows with what it carries
+	base := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 90 * time.Second,
+		TLSHandshakeTimeout: 20 * time.Second, IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 8}}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, base)
 	src := &savingSource{src: conf.TokenSource(ctx, tok), store: store, account: account, last: tok.AccessToken}
 	c := oauth2.NewClient(ctx, oauth2.ReuseTokenSource(tok, src))
-	c.Timeout = 60 * time.Second
 	return c, nil
 }
 

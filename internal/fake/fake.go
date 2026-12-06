@@ -32,6 +32,7 @@ type Message struct {
 	Files        []File
 	Date         time.Time
 	HistoryID    int
+	MessageID    string // the Message-ID header, when sent with one
 }
 
 // File is an attachment, in mail or chat.
@@ -70,10 +71,55 @@ type Server struct {
 	People   map[string][2]string // users/N -> name, email
 	Sent     []string             // raw messages sent, decoded
 	Requests []string
-	uploads  map[string]File // chat media by resource name
+	uploads  map[string]File   // chat media by resource name
+	requests map[string]string // chat requestId -> the message it made
+	events   []histEvent       // the change feed
 	// NeedsScope makes starting chats fail the way an old sign-in does
 	NeedsScope bool
+	// Fault, when set, may answer a request with an error instead (code
+	// > 0): rate limits, outages, refusals, for the tests
+	Fault func(method, path string) (code int, msg string)
+	// MaxBatch is the most ids messages/batchModify takes (0: Gmail's 1,000)
+	MaxBatch int
 }
+
+// SetFault sets Fault while the server runs.
+func (s *Server) SetFault(f func(method, path string) (int, string)) {
+	s.mu.Lock()
+	s.Fault = f
+	s.mu.Unlock()
+}
+
+// SetMaxBatch sets MaxBatch while the server runs.
+func (s *Server) SetMaxBatch(n int) {
+	s.mu.Lock()
+	s.MaxBatch = n
+	s.mu.Unlock()
+}
+
+// ThreadLabels are the labels of a thread's messages (a copy, safe while
+// the server runs).
+func (s *Server) ThreadLabels(thread string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, m := range s.Messages {
+		if m.ThreadID == thread {
+			out = append(out, m.Labels...)
+		}
+	}
+	return out
+}
+
+// RequestsSnapshot is a copy of Requests, safe while the server runs.
+func (s *Server) RequestsSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.Requests...)
+}
+
+// RateLimit is the error Gmail answers when narada is too fast.
+const RateLimit = "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com'"
 
 func New() *Server {
 	return &Server{Email: "you@example.com", Me: "users/1", history: 100, nextID: 1000, Drafts: map[string]string{},
@@ -98,7 +144,37 @@ func (s *Server) AddMail(m Message) string {
 	s.history++
 	m.HistoryID = s.history
 	s.Messages = append(s.Messages, &m)
+	s.events = append(s.events, histEvent{s.history, "messagesAdded", m.ID, m.ThreadID, nil})
 	return m.ID
+}
+
+// histEvent is one record of Gmail's change feed, as Gmail types them.
+type histEvent struct {
+	id              int
+	kind            string // messagesAdded, labelsAdded, labelsRemoved
+	msgID, threadID string
+	labels          []string
+}
+
+// labelEvents records a label change on a message (what really changed).
+func (s *Server) labelEvents(m *Message, before []string) {
+	var added, removed []string
+	for _, l := range m.Labels {
+		if !has(before, l) {
+			added = append(added, l)
+		}
+	}
+	for _, l := range before {
+		if !has(m.Labels, l) {
+			removed = append(removed, l)
+		}
+	}
+	if len(added) > 0 {
+		s.events = append(s.events, histEvent{s.history, "labelsAdded", m.ID, m.ThreadID, added})
+	}
+	if len(removed) > 0 {
+		s.events = append(s.events, histEvent{s.history, "labelsRemoved", m.ID, m.ThreadID, removed})
+	}
 }
 
 func (s *Server) AddSpace(sp Space) {
@@ -245,7 +321,53 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(rawBody, &body)
 	}
 	q := r.URL.Query()
+	if s.Fault != nil {
+		if code, msg := s.Fault(r.Method, p); code > 0 {
+			fail(w, code, msg)
+			return
+		}
+	}
 	switch {
+	case p == "/gmail/v1/users/me/messages/batchModify":
+		ids := strs(body["ids"])
+		max := s.MaxBatch
+		if max == 0 {
+			max = 1000
+		}
+		if len(ids) > max {
+			fail(w, 400, fmt.Sprintf("Too many ids: at most %d", max))
+			return
+		}
+		add, remove := strs(body["addLabelIds"]), strs(body["removeLabelIds"])
+		s.history++
+		for _, id := range ids {
+			m := s.message(id)
+			if m == nil {
+				continue // Gmail skips ids it doesn't know
+			}
+			before := append([]string(nil), m.Labels...)
+			defer s.labelEvents(m, before)
+			for _, l := range remove {
+				m.Labels = without(m.Labels, l)
+			}
+			for _, l := range add {
+				if !has(m.Labels, l) {
+					m.Labels = append(m.Labels, l)
+				}
+			}
+			m.HistoryID = s.history
+		}
+		w.WriteHeader(204)
+	case p == "/gmail/v1/users/me/messages" && r.Method == "GET":
+		var out []map[string]string
+		want, _ := strings.CutPrefix(q.Get("q"), "rfc822msgid:")
+		want = strings.Trim(want, "<>")
+		for _, m := range s.Messages {
+			if want != "" && strings.Trim(m.MessageID, "<>") == want {
+				out = append(out, map[string]string{"id": m.ID, "threadId": m.ThreadID})
+			}
+		}
+		write(w, map[string]any{"messages": out})
 	case p == "/gmail/v1/users/me/profile":
 		write(w, map[string]any{"emailAddress": s.Email, "historyId": strconv.Itoa(s.history)})
 	case p == "/gmail/v1/users/me/labels":
@@ -310,17 +432,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, m := range msgs {
 				out = append(out, s.gmailMessage(m))
 			}
-			write(w, map[string]any{"id": id, "messages": out})
+			version := 0
+			for _, m := range msgs {
+				version = max(version, m.HistoryID)
+			}
+			write(w, map[string]any{"id": id, "historyId": strconv.Itoa(version), "messages": out})
 		case "modify", "trash", "untrash":
 			add, remove := strs(body["addLabelIds"]), strs(body["removeLabelIds"])
 			if action == "trash" {
 				add, remove = []string{"TRASH"}, []string{"INBOX"}
 			}
 			if action == "untrash" {
-				add, remove = []string{"INBOX"}, []string{"TRASH"}
+				add, remove = nil, []string{"TRASH"} // as Gmail: out of the bin, not back in the inbox
 			}
 			s.history++
 			for _, m := range msgs {
+				before := append([]string(nil), m.Labels...)
+				defer s.labelEvents(m, before)
 				for _, l := range remove {
 					m.Labels = without(m.Labels, l)
 				}
@@ -331,7 +459,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				m.HistoryID = s.history
 			}
-			write(w, map[string]any{"id": id})
+			write(w, map[string]any{"id": id, "historyId": strconv.Itoa(s.history)})
 		}
 	case p == "/gmail/v1/users/me/history":
 		start, _ := strconv.Atoi(q.Get("startHistoryId"))
@@ -339,9 +467,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, "history too old")
 			return
 		}
+		// typed records, as Gmail sends them; a message changed some other
+		// way (a test setting it directly) as an untyped one
 		var hs []any
+		covered := map[string]bool{}
+		for _, e := range s.events {
+			if e.id <= start {
+				continue
+			}
+			msg := map[string]string{"id": e.msgID, "threadId": e.threadID}
+			rec := map[string]any{"id": strconv.Itoa(e.id), "messages": []map[string]string{msg}}
+			if e.kind == "messagesAdded" {
+				rec[e.kind] = []map[string]any{{"message": msg}}
+			} else {
+				rec[e.kind] = []map[string]any{{"message": msg, "labelIds": e.labels}}
+			}
+			hs = append(hs, rec)
+			covered[e.msgID] = true
+		}
 		for _, m := range s.Messages {
-			if m.HistoryID > start {
+			if m.HistoryID > start && !covered[m.ID] {
 				hs = append(hs, map[string]any{"messages": []map[string]string{{"id": m.ID, "threadId": m.ThreadID}}})
 			}
 		}
@@ -376,13 +521,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		thread, _ := body["threadId"].(string)
 		m := &Message{ID: s.id(), ThreadID: thread, Labels: []string{"SENT"}, From: s.Email, To: msg.Header.Get("To"), Cc: msg.Header.Get("Cc"),
-			Subject: mime.DecodeHeader(msg.Header.Get("Subject")), Body: text, Files: files, Date: time.Now()}
+			Subject: mime.DecodeHeader(msg.Header.Get("Subject")), Body: text, Files: files, Date: time.Now(), MessageID: msg.Header.Get("Message-ID")}
 		if m.ThreadID == "" {
 			m.ThreadID = m.ID
 		}
 		s.history++
 		m.HistoryID = s.history
 		s.Messages = append(s.Messages, m)
+		s.events = append(s.events, histEvent{s.history, "messagesAdded", m.ID, m.ThreadID, nil})
 		write(w, map[string]string{"id": m.ID, "threadId": m.ThreadID})
 	case p == "/gmail/v1/users/me/drafts":
 		id := "d" + s.id()
@@ -575,6 +721,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == "POST" {
+			if rid := q.Get("requestId"); rid != "" {
+				if s.requests == nil {
+					s.requests = map[string]string{}
+				}
+				if old, ok := s.requests[rid]; ok {
+					write(w, map[string]string{"name": old}) // Chat: the same request, the same message
+					return
+				}
+				defer func() {
+					if n := len(s.Chat); n > 0 && s.Chat[n-1].Space == name {
+						s.requests[rid] = s.Chat[n-1].Name
+					}
+				}()
+			}
 			m := &ChatMessage{Name: name + "/messages/" + s.id(), Space: name, Sender: s.Me, Text: fmt.Sprint(body["text"]), Created: time.Now()}
 			if q, ok := body["quotedMessageMetadata"].(map[string]any); ok {
 				m.Quoted = fmt.Sprint(q["name"])
@@ -789,4 +949,28 @@ func (s *Server) Seed() {
 	s.AddChat(ChatMessage{Name: "spaces/dm-priya/messages/m-notes", Space: "spaces/dm-priya", Sender: "users/1", Text: "sent you the 3.8 notes", Created: today(9, 40)})
 	s.AddChat(ChatMessage{Space: "spaces/dm-priya", Sender: "users/2", Text: "can you check my mail? need the release answer today", Created: today(9, 44),
 		Quoted: "spaces/dm-priya/messages/m-notes", Reactions: map[string]int{"👍": 1}})
+}
+
+// MessageLabels are one message's labels (a copy, safe while the server runs).
+func (s *Server) MessageLabels(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.Messages {
+		if m.ID == id {
+			return append([]string(nil), m.Labels...)
+		}
+	}
+	return nil
+}
+
+// RemoveMessage deletes a message, as deleting it on the web does.
+func (s *Server) RemoveMessage(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, m := range s.Messages {
+		if m.ID == id {
+			s.Messages = append(s.Messages[:i], s.Messages[i+1:]...)
+			return
+		}
+	}
 }

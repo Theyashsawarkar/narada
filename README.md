@@ -261,6 +261,35 @@ action, `/` finds anything (an action, a chat, a person, a message or a
 mail), and `?` lists every key. A key that moved says where it went (`:news`
 lists them all, as the screen does once after an update).
 
+**What you see is seen.** A mail, a Google Chat space or a WhatsApp chat
+you go to (opened, or just moved to in the list) and that stays on the
+right for a moment (`read_after`, a second) is marked read: Gmail's unread
+goes, Chat's read state moves, and WhatsApp sends its blue ticks. A reply
+that comes in while the chat is on the screen is seen the same way, once it
+has been drawn a moment, without having to answer it. Only what was drawn
+is marked: a message that arrives just after stays unread until it, too,
+has been on the screen a moment, and a chat scrolled up away from its
+newest messages isn't seen until you're at its end. Moving on within that
+moment marks nothing; so does what only came under the cursor because the
+list moved (starting up, or the Unread section, which keeps what you read
+there on its list until you leave it, so the next one doesn't slide under
+the cursor). Nothing is marked under a popup (search, `:`, the palette…),
+while the terminal has no focus, or in a tmux window or pane you aren't
+on. WhatsApp statuses are never shown as seen to the people who posted
+them.
+
+**Mail waiting for Gmail.** A change (read, archive, star, a label, trash)
+shows at once and goes to Gmail behind it. When Gmail is busy the toast
+turns yellow ("archived · Gmail is busy, it goes by itself") and the
+line of sections says what waits, on its right: `◷ 3 changes on their way`, `catching up ▰▰▱▱ 1,064
+to go` while a sync downloads what changed (newest first), and when Gmail
+asked narada to slow down, until when. A change Gmail refused for good is
+put back as it was and shows in red (`! Gmail refused 1 change · :queue`).
+`:queue` lists every change waiting or refused: `R` sends one now (or a
+refused one again), `x` cancels it. A send that failed for a passing
+reason shows in Sent as `◷ not sent yet · again 13:40` and goes by itself;
+`R` tries it now.
+
 **The command bar** (`:`) floats in the middle: type a few letters and the
 rest of the best match shows in grey (`→` takes it), with up to eight
 suggestions and their keys; `Tab` picks, `Enter` runs. Arguments complete
@@ -570,6 +599,15 @@ compose screen's body works the same way (`Ctrl+s` sends the mail).
 | <kbd>n</kbd> | Cancel the agent's message (decline; nothing is sent) |
 | <kbd>q</kbd> | Leave the agent's message waiting and go back |
 
+**Mail waiting for Gmail (:queue)**
+
+| Keys | What it does |
+|---|---|
+| <kbd>j</kbd> or <kbd>k</kbd> | Pick the next or previous change waiting for Gmail |
+| <kbd>R</kbd> | Send the picked mail change to Gmail now (a refused one: try again) |
+| <kbd>x</kbd> | Cancel the picked mail change (y confirms; put back as it was) |
+| <kbd>q</kbd> | Close the list of mail waiting for Gmail |
+
 **First start**
 
 | Keys | What it does |
@@ -828,12 +866,21 @@ for each person with a status up); `i` types a message, `r` on a picked message 
 picking yours again takes it back, and other people's show under their messages),
 `@` while typing lists who you can tag (a group's members and whoever has written
 there; type to narrow it) and tags show as names: the name you saved, else the name
-they gave themselves, and their number only when neither is known,
-`Space e e` edits a message of yours (for 15 minutes, as WhatsApp allows), `dd`
+they gave themselves, and their number only when neither is known (a tag
+that came as WhatsApp's hidden id gets its name as soon as WhatsApp says whose
+it is); a tag of you shows as `@You`, and a chat with unread messages that
+tag you has a pink `@n` beside its name. Only the names you picked from the
+list become tags, as whole names and in the chat you picked them in; on the
+screen, searching a name also finds messages that tag that person. Agents
+(`whatsapp_read`, the digest) and `narada whatsapp read` show tags by name
+too (`@the user` / `@you` for you; `--json` keeps the numbers in the text
+and lists who they are under `tags`), and to tag someone in a message an
+agent writes `@` and their number. `Space e e` edits a message of yours (for 15 minutes, as WhatsApp allows), `dd`
 (then `y`) deletes it for everyone (someone else's: for you, here only), `Space i f` forwards
 the picked message to another chat, and `R` on someone's message in a group
 replies to them privately, quoting it,
-and opening a chat marks it read (the sender sees blue ticks). `e` archives
+and a chat on the screen a moment is read (the sender sees blue ticks; see
+"What you see is seen"). `e` archives
 a chat (the Archived section has them), `Space m p` pins it (three at most, as
 WhatsApp allows), `Space m u` marks it unread, `Space m z` mutes it (8 hours, again a week,
 again always, again unmuted; muted chats don't notify), `B B` blocks the
@@ -961,7 +1008,7 @@ claude  → contacts_find → mail_send
 | `whatsapp_send` | One message to one WhatsApp chat (or `forward`: a message forwarded there; `poll_options`: a poll; `location`, `contact`: a place or a contact card), optionally with local files (`attachments`, up to 2 GB each, only ones you asked for: each goes as its own message, the text as the first one's caption) or replying to a message (`reply_to` a status id answers that status, only to whoever posted it; an emoji alone is the quick reaction); opens click-to-chat when not linked (text only) | **always asks you** |
 | `attachment_save` | Download a mail's attachments or a chat or WhatsApp message's files into `~/Downloads/narada` | saves files |
 | `contacts_find` | A name to an address you've written to | reads |
-| `digest` | Today's mail and unread chat, ready to summarise | reads |
+| `digest` | Today's mail, unread Google Chat and unread WhatsApp chats, ready to summarise | reads |
 
 The `A` and `Space k` keys in the screen run `claude -p` (your
 `ai_command`) with the same server, so they use your Claude login. No API
@@ -1073,7 +1120,8 @@ Every command has `--help`; the read commands take `--json`.
 | `narada mail read <thread> [--mark-read]` | A whole thread as text |
 | `narada mail search <query> [--local]` | Gmail search syntax; `--local` searches the local copy |
 | `narada mail send --to A --subject S [--reply THREAD [--all]]` | Send; the body from stdin or `$EDITOR`; waits the undo window (Ctrl+c cancels) |
-| `narada mail archive\|unarchive\|trash\|untrash\|mark-read\|unread\|star\|unstar <thread>...` | Change threads |
+| `narada mail archive\|unarchive\|trash\|untrash\|mark-read\|unread\|star\|unstar <thread>...` | Change threads (batched; what Gmail can't take now waits and goes by itself). `untrash` takes a thread out of the bin and back into the inbox, as does undoing a trash, also for a thread that was archived before |
+| `narada mail queue [--json]` | What waits for Gmail: threads still downloading, changes on their way, changes Gmail refused (`retry <id>`, `cancel <id>`), threads set aside after failing to download (`refetch`) |
 | `narada chat list [--unread]` | Spaces and DMs |
 | `narada chat read <space> [--mark-read]` | A space's recent messages (`<space>` is its id or part of its name) |
 | `narada chat send <space> <text> [--thread T]` | Post in a space or DM |
@@ -1096,7 +1144,7 @@ Every command has `--help`; the read commands take `--json`.
 | `narada whatsapp delete <message> [--for-me]` | Delete a message you sent, for everyone; `--for-me` removes any message from this machine only |
 | `narada whatsapp forward <message> <to>` | Forward a message (text, photo, video, voice note, document); it shows as forwarded |
 | `narada whatsapp save <message> [N\|all] [--dir DIR]` | Download a message's photo, video, voice note or document (`whatsapp read` shows the ids and files); when the daemon holds WhatsApp it downloads it and this waits |
-| `narada status [--json\|--tmux]` | Unread counts (the daemon also keeps them in `~/.local/state/narada/counts.json`, for a bar to watch) |
+| `narada status [--json\|--tmux]` | Unread counts (the daemon also keeps them in `~/.local/state/narada/counts.json`, for a bar to watch), and mail waiting for Gmail: `--json` has `catching_up` (threads still to download, per account), `mail_waiting` (why an account's mail waits: a passing reason, not an error; `errors` holds what needs you), `queued_threads` (threads with a change on its way), `refused_changes` and `retrying_sends`; `--tmux` adds `󰇮 ↓N` while catching up and a red `󰇮 ✗N` when Gmail refused a change |
 | `narada sync` | Sync every account now |
 | `narada outbox` / `outbox cancel <id>` | Sends of the last week; stop one in its undo window |
 | `narada approve [id]` | Answer an agent's send that waits for you |
@@ -1151,6 +1199,9 @@ mail_interval = "60s"       # how often the background sync checks Gmail
 chat_interval = "30s"       # and Google Chat
 initial_days  = 30          # how far back the first sync goes
 max_threads   = 150         # at most this many threads on the first sync (older mail: search)
+read_after    = "1s"        # a mail or chat on the screen this long is read (seen); "0s": only when opened
+# lengths of time are like "1s", "500ms" or "2m" (a bare number is seconds);
+# one that can't be read keeps its default and `narada doctor` says so
 notify        = true        # desktop notifications for new mail and DMs
 list_style    = "panel"  # the lists: panel (rows, the picked one a card) or cards (a box each)
 images        = "auto" # photos in the screen: auto (kitty graphics, else coloured blocks), kitty, blocks, off
@@ -1200,6 +1251,9 @@ file it writes and the screen follows your theme.
 | `~/.local/share/narada/whatsapp.db` | This device's WhatsApp keys (mode 600; `whatsapp unlink` logs out) |
 | `~/.local/state/narada/agent.log` | What agents did |
 | `~/.local/state/narada/sections.json` | Searches saved with `Space a g` |
+| `~/.local/state/narada/gmail-pace-<account>` | How fast narada may ask Gmail now, shared by every narada of the account (after Google says "too fast", they all rest) |
+| `~/.local/state/narada/signin.stamp` | Touched when an account signs in or out, so every running narada picks up the new sign-in |
+| `~/.local/state/narada/screen.log` | What the screen's own syncs log (never drawn over the screen) |
 | `~/.local/state/narada/counts.json` | The unread counts, exactly as `narada status --json` prints them, rewritten (atomically, by rename) only when they change. A status bar should watch this file rather than the database, which changes all the time (WhatsApp, syncs) without the counts moving |
 | `~/.config/systemd/user/narada.service` | The background sync (`service install`; packages ship it as `systemd/narada.service`) |
 | `~/.config/systemd/user/narada-mcp.socket` | The agents' socket, held by systemd (`service install`; `systemd/narada-mcp.socket`) |
@@ -1207,7 +1261,9 @@ file it writes and the screen follows your theme.
 
 `NARADA_HOME` puts all of narada's files under one folder (tests and
 `demo` use it). `NARADA_GOOGLE_URL` sends every API call to a fake Google
-(the test suite's). The usual `XDG_*` variables are respected.
+(the test suite's). `NARADA_DEBUG_HTTP=1` prints every Google request
+(method, address, answer, time) and the body of every error answer to
+stderr, for finding out why a sync fails or what it costs. The usual `XDG_*` variables are respected.
 
 ## How it works
 
@@ -1218,7 +1274,17 @@ file it writes and the screen follows your theme.
   MCP server read that copy, so they open instantly; the screen syncs on
   its own only when the daemon isn't running, and right after you change
   something. A lock lets only one process sync an account at a time, and
-  Gmail requests are paced well under Google's per-minute limit.
+  Gmail requests are paced under Google's per-minute limit, slowing down
+  by themselves when Google says "too fast".
+- **Nothing is lost when Gmail says no.** A sync queues the threads that
+  changed and moves on in Gmail's change feed at once, then downloads
+  them newest first; a rate limit or a crash only leaves the rest for the
+  next sync. Mail changes (read, archive, star, labels, trash) show at
+  once and go to Gmail through a queue, many threads per call; what Gmail
+  can't take now goes again by itself, and what it refuses for good is
+  undone here and kept with Gmail's reason (`narada mail queue`). A send
+  that fails for a passing reason goes again by itself, checked first so
+  it never goes twice ([ADR 12](docs/adr/0012-work-that-survives-gmail-saying-no.md)).
 - **One send path.** Every send, from you or an agent, becomes an outbox
   row: `approval` (an agent's, waiting for you) → `queued` (the undo
   window) → claimed by whichever process gets there first → `sent` or
@@ -1282,13 +1348,23 @@ Design decisions are recorded in [docs/adr](docs/adr).
 - **No WhatsApp statuses**: they last a day, and come from the phone when
   narada connects. `~/.local/state/narada/whatsapp.log` says why one was
   dropped (one it couldn't decrypt, say).
+- **"Gmail asked narada to slow down"**: Gmail limits how much one person
+  may ask for a minute. narada slows down and goes on by itself; after a
+  long time away it catches up newest first (`narada mail queue` shows how
+  many threads are left). Nothing needs doing.
+- **A change didn't reach Gmail**: `narada mail queue` lists changes on
+  their way and those Gmail refused, with its reason; `narada mail queue
+  retry <id>` sends one again, `cancel <id>` drops it and undoes it here.
 - **Logs**: `journalctl --user -u narada -f`; WhatsApp's own warnings in
   `~/.local/state/narada/whatsapp.log`.
 
 ## Contributing
 
 `make check` runs what CI runs: `go vet`, `gofmt`, ShellCheck, the tests
-(against a fake Google, `internal/fake`) and the website check. Keys live
+(against a fake Google, `internal/fake`) and the website check. `make race`
+runs the race detector over the packages with concurrency (about half an
+hour; the queue, sync and send edge cases live in
+`internal/app/*_edge_test.go`). Keys live
 in `internal/tui/keys.go`; after changing one, run
 `go test ./internal/tui -update` (it rewrites `scripts/keybindings`) and
 update the tables above. Every change gets a CHANGELOG entry.

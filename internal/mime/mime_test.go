@@ -2,6 +2,9 @@ package mime
 
 import (
 	"encoding/base64"
+	stdmime "mime"
+	"mime/multipart"
+	stdmail "net/mail"
 	"strings"
 	"testing"
 )
@@ -53,10 +56,59 @@ func TestBuild(t *testing.T) {
 	}
 	b, _ := base64.URLEncoding.DecodeString(raw)
 	s := string(b)
-	for _, want := range []string{"To: Priya <priya@x.example>", "Subject: =?utf-8?q?Re:_Thursday_=E2=80=94_ok=3F?=", "In-Reply-To: <a@b>", "Content-Transfer-Encoding: base64"} {
+	for _, want := range []string{"To: Priya <priya@x.example>", "In-Reply-To: <a@b>", "Content-Transfer-Encoding: base64"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in\n%s", want, s)
 		}
+	}
+	msg, err := stdmail.ReadMessage(strings.NewReader(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := DecodeHeader(msg.Header.Get("Subject")); got != "Re: Thursday — ok?" {
+		t.Errorf("subject reads back as %q", got)
+	}
+}
+
+// A long subject in an Indian script stays within mail's line limit and
+// reads back whole; an attachment name with quotes can't break its header.
+func TestBuildLongSubjectAndOddNames(t *testing.T) {
+	subj := strings.Repeat("नमस्ते मित्र, बैठक गुरुवार को है। ", 6)
+	raw, err := Build(Draft{From: "me@x.example", To: []string{"a@x.example"}, Subject: subj, Body: "b",
+		Files: []File{{Name: `a"b; c.txt`, Type: "text/plain", Data: []byte("x")}, {Name: "रिपोर्ट.pdf", Type: "application/pdf", Data: []byte("y")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := base64.URLEncoding.DecodeString(raw)
+	for _, line := range strings.Split(string(b), "\r\n") {
+		if len(line) > 998 {
+			t.Fatalf("a %d-byte line", len(line))
+		}
+	}
+	msg, err := stdmail.ReadMessage(strings.NewReader(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := DecodeHeader(msg.Header.Get("Subject")); got != subj {
+		t.Fatalf("subject reads back as %q", got)
+	}
+	_, params, err := stdmime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var names []string
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			break
+		}
+		if fn := part.FileName(); fn != "" {
+			names = append(names, fn)
+		}
+	}
+	if strings.Join(names, "|") != `a"b; c.txt|रिपोर्ट.pdf` {
+		t.Fatalf("attachment names read back as %q", names)
 	}
 	if _, err := Build(Draft{To: []string{"nope"}}); err == nil {
 		t.Error("bad address accepted")

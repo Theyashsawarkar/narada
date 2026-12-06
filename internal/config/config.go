@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -105,8 +107,11 @@ type Colors struct {
 }
 
 type Config struct {
-	SendPolicy  string `toml:"send_policy"`
-	UndoSeconds int    `toml:"undo_seconds"`
+	// Warnings: settings that couldn't be read and fell back to their
+	// defaults (doctor shows them)
+	Warnings    []string `toml:"-"`
+	SendPolicy  string   `toml:"send_policy"`
+	UndoSeconds int      `toml:"undo_seconds"`
 	// AgentUndoSeconds: the least an agent's send waits before going out
 	// when it didn't ask you (chat included), so its notification can
 	// cancel it
@@ -123,6 +128,9 @@ type Config struct {
 	Keep string `toml:"keep"`
 	// OlderPage is how many older threads "load older" fetches at a time
 	OlderPage int `toml:"older_page"`
+	// ReadAfter: a mail, chat or WhatsApp chat shown on the screen this
+	// long is marked read/seen, as when you open it (0: only when opened)
+	ReadAfter duration `toml:"read_after"`
 	// ScrollLines is how far Ctrl+j / Ctrl+k scroll what's open (3)
 	ScrollLines int `toml:"scroll_lines"`
 	// Images: how photos show in the screen: "auto" (kitty's graphics
@@ -167,12 +175,49 @@ type Keys struct {
 	Normal map[string]string `toml:"normal"`
 }
 
-type duration struct{ time.Duration }
+// duration is a length of time in config.toml: "1s", "500ms", "2m" (a
+// bare number is seconds). One that can't be read keeps the default and
+// says so (Config.Warnings) instead of stopping narada.
+type duration struct {
+	time.Duration
+	bad string // what was written, when it couldn't be read
+}
 
-func (d *duration) UnmarshalText(b []byte) error {
-	v, err := time.ParseDuration(string(b))
-	d.Duration = v
-	return err
+func (d *duration) UnmarshalTOML(v any) error {
+	switch x := v.(type) {
+	case string:
+		p, err := time.ParseDuration(strings.TrimSpace(x))
+		if err != nil {
+			if n, nerr := strconv.ParseFloat(strings.TrimSpace(x), 64); nerr == nil {
+				p, err = time.Duration(n*float64(time.Second)), nil
+			}
+		}
+		if err != nil {
+			d.bad = fmt.Sprintf("%q", x)
+			return nil
+		}
+		d.Duration = p
+	case int64:
+		d.Duration = time.Duration(x) * time.Second
+	case float64:
+		d.Duration = time.Duration(x * float64(time.Second))
+	default:
+		d.bad = fmt.Sprint(v)
+	}
+	return nil
+}
+
+// shortDuration writes a length of time the way config.toml takes it,
+// without Go's trailing zeros ("1m", not "1m0s").
+func shortDuration(d time.Duration) string {
+	out := d.String()
+	if strings.HasSuffix(out, "m0s") {
+		out = strings.TrimSuffix(out, "0s")
+	}
+	if strings.HasSuffix(out, "h0m") {
+		out = strings.TrimSuffix(out, "0m")
+	}
+	return out
 }
 
 func (d duration) MarshalText() ([]byte, error) { return []byte(d.String()), nil }
@@ -182,11 +227,12 @@ func Default() Config {
 		SendPolicy:       PolicyConfirm,
 		UndoSeconds:      10,
 		AgentUndoSeconds: 10,
-		MailInterval:     duration{60 * time.Second},
-		ChatInterval:     duration{30 * time.Second},
+		MailInterval:     duration{Duration: 60 * time.Second},
+		ChatInterval:     duration{Duration: 30 * time.Second},
 		InitialDays:      30,
 		Keep:             "none",
 		OlderPage:        10,
+		ReadAfter:        duration{Duration: time.Second},
 		ScrollLines:      3,
 		NerdFont:         true,
 		MaxThreads:       150,
@@ -226,6 +272,21 @@ func Load(p Paths) (Config, error) {
 	if len(c.Sections) == 0 {
 		c.Sections = sections
 	}
+	dd := Default()
+	for _, f := range []struct {
+		name string
+		v    *duration
+		def  duration
+	}{{"mail_interval", &c.MailInterval, dd.MailInterval}, {"chat_interval", &c.ChatInterval, dd.ChatInterval}, {"read_after", &c.ReadAfter, dd.ReadAfter}} {
+		switch {
+		case f.v.bad != "":
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s = %s isn't a length of time like \"1s\" or \"500ms\"; using %s", f.name, f.v.bad, shortDuration(f.def.Duration)))
+			*f.v = f.def
+		case f.v.Duration < 0:
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s = %q can't be less than nothing; using %s", f.name, f.v.Duration.String(), shortDuration(f.def.Duration)))
+			*f.v = f.def
+		}
+	}
 	if c.Include != "" {
 		inc := expand(c.Include)
 		var theme struct {
@@ -240,11 +301,29 @@ func Load(p Paths) (Config, error) {
 	default:
 		return c, fmt.Errorf("send_policy %q: use confirm, known-contacts, allow or trust", c.SendPolicy)
 	}
+	// nonsense values fall back to the defaults (a 0 interval would sync
+	// non-stop; 0 threads would sync nothing)
+	d := Default()
+	if c.MailInterval.Duration < 10*time.Second {
+		c.MailInterval = d.MailInterval
+	}
+	if c.ChatInterval.Duration < 5*time.Second {
+		c.ChatInterval = d.ChatInterval
+	}
+	if c.MaxThreads <= 0 {
+		c.MaxThreads = d.MaxThreads
+	}
+	if c.InitialDays <= 0 {
+		c.InitialDays = d.InitialDays
+	}
 	if c.AgentUndoSeconds < 0 {
 		c.AgentUndoSeconds = 0
 	}
 	if c.ChatUndoSeconds < 0 {
 		c.ChatUndoSeconds = 0
+	}
+	if c.ReadAfter.Duration < 0 {
+		c.ReadAfter = d.ReadAfter
 	}
 	if c.OlderPage <= 0 {
 		c.OlderPage = 10
@@ -313,7 +392,7 @@ const Example = `# ~/.config/narada/config.toml -- every line is optional.
 send_policy = "confirm"
 agent_undo_seconds = 10  # an agent's send that didn't ask waits at least this long
 
-undo_seconds  = 10     # every mail waits this long; z (or Ctrl+c) cancels
+undo_seconds  = 10     # every mail waits this long; u (or Ctrl+c) cancels
 chat_undo_seconds = 0  # the same for chat messages (default: sent at once)
 mail_interval = "60s"  # how often the background sync checks Gmail
 chat_interval = "30s"  # and Google Chat
@@ -321,6 +400,7 @@ initial_days  = 30     # how far back the quick first sync goes
 keep          = "none" # download older mail in the background too: "all", "1y", "6m", "90d" (default: none)
 nerd_font     = true   # round avatars (needs a Nerd Font, as most terminal setups have)
 older_page    = 10     # how many older threads j at the end of a list loads (+ / - change it there)
+read_after    = "1s"   # a mail or chat on the screen this long is read (seen, with WhatsApp's blue ticks): opened or just shown; "0s": only when opened
 max_threads   = 150    # at most this many threads on the first sync (older mail: search)
 notify        = false  # desktop notifications: new mail and DMs, an agent's send and its cancel button, failed sends (off: none at all; the tmux capsule shows what came)
 list_style    = "panel"  # the lists: panel (rows, the picked one a card) or cards (a box each)

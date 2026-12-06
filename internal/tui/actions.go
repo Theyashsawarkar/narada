@@ -87,6 +87,20 @@ func (m *Model) pickInOpenChat() {
 
 // run does the action act, count times where that means something.
 func (m Model) run(act string, count int) (tea.Model, tea.Cmd) {
+	nm, cmd := m.runAct(act, count)
+	if act == "archive" || act == "undo" || act == "redo" || strings.HasPrefix(act, "delete") {
+		// rows went or came back: what lands under the cursor isn't where
+		// you went, so it isn't seen until your next key (what you see is
+		// seen, not what an archive slid there)
+		if x, ok := nm.(Model); ok {
+			x.userMoved = false
+			nm = x
+		}
+	}
+	return nm, cmd
+}
+
+func (m Model) runAct(act string, count int) (tea.Model, tea.Cmd) {
 	count = max(1, count)
 	old := func(k string) (tea.Model, tea.Cmd) { return m.actKey(k) }
 	repeat := func(k string) (tea.Model, tea.Cmd) {

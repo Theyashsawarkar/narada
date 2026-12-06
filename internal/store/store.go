@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -21,8 +24,9 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
-	path string
+	pruneDone atomic.Int64 // when mail_done was last pruned (NoteDone)
+	db        *sql.DB
+	path      string
 	// OnWrite is called after a write that changed something (the
 	// unread counts may have moved); OnQueue after work was queued for
 	// whoever delivers: an outbox row, WhatsApp receipts, reactions,
@@ -111,7 +115,7 @@ CREATE TABLE IF NOT EXISTS whatsapp_reads (space TEXT NOT NULL, msg TEXT NOT NUL
 `
 
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", "file:"+path+"?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +136,7 @@ func Open(path string) (*Store, error) {
 }
 
 // schemaVersion: bump it with a step in migrate.
-const schemaVersion = 17
+const schemaVersion = 25
 
 func migrate(db *sql.DB) error {
 	var v int
@@ -307,8 +311,152 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if v < 18 {
+		// v18: work that must not be lost when Google says no. mail_pending
+		// holds the threads a sync still has to fetch (the history id moves
+		// on at once, so a rate limit never throws a sync's work away);
+		// mail_actions holds label changes, trash and untrash waiting to
+		// reach Gmail (batched, retried); outbox.attempts counts a send's
+		// tries (a send that failed for a passing reason goes again).
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS mail_pending (account TEXT NOT NULL, thread_id TEXT NOT NULL, seq INTEGER NOT NULL,
+			  notify INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, thread_id))`,
+			`CREATE TABLE IF NOT EXISTS mail_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, op TEXT NOT NULL,
+			  threads TEXT NOT NULL, add_labels TEXT NOT NULL DEFAULT '[]', remove_labels TEXT NOT NULL DEFAULT '[]',
+			  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, batch INTEGER NOT NULL DEFAULT 0,
+			  created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued', error TEXT NOT NULL DEFAULT '', done_count INTEGER NOT NULL DEFAULT 0)`,
+			`ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+		} {
+			if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				return err
+			}
+		}
+	}
+	if v < 19 {
+		// v19: how often a queued thread failed to download for a reason
+		// that isn't passing (after a few it is set aside); each queued
+		// change keeps its threads' labels from before it (to put them back
+		// exactly if Gmail refuses it); mail keeps "newest mail in" apart
+		// from "everything in" (mail_progress), and chat its own error
+		for _, q := range []string{
+			`ALTER TABLE mail_pending ADD COLUMN tries INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE mail_actions ADD COLUMN before TEXT NOT NULL DEFAULT '{}'`,
+			`ALTER TABLE accounts ADD COLUMN mail_progress INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE accounts ADD COLUMN chat_error TEXT NOT NULL DEFAULT ''`,
+		} {
+			if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				return err
+			}
+		}
+	}
+	if v < 20 {
+		// v20: why mail waits (Gmail asked narada to slow down, the
+		// network is down): a passing state, kept apart from errors, which
+		// need you
+		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN mail_wait TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	if v < 21 {
+		// v21: each thread's version in Gmail (its history id): an older
+		// copy (a download that started before a newer change was applied)
+		// never overwrites a newer one
+		// and each send remembers whether any try may have reached Google
+		// (a later try's error doesn't wipe that out)
+		for _, q := range []string{
+			`ALTER TABLE threads ADD COLUMN version INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE outbox ADD COLUMN maybe_sent INTEGER NOT NULL DEFAULT 0`,
+		} {
+			if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				return err
+			}
+		}
+	}
+	if v < 22 {
+		// v22: each attempt at a send holds a claim token: only the claim
+		// still on may send, fail or retry it, and a live sender taken for
+		// dead takes its claim back with its next heartbeat
+		// and changes that just reached Gmail are kept a while per thread,
+		// so a download that started before one doesn't hide it
+		for _, q := range []string{
+			`ALTER TABLE outbox ADD COLUMN claim TEXT NOT NULL DEFAULT ''`,
+			`CREATE TABLE IF NOT EXISTS mail_done (account TEXT NOT NULL, thread_id TEXT NOT NULL, op TEXT NOT NULL,
+			  add_labels TEXT NOT NULL DEFAULT '[]', remove_labels TEXT NOT NULL DEFAULT '[]', done_at INTEGER NOT NULL)`,
+			`CREATE INDEX IF NOT EXISTS mail_done_thread ON mail_done(account, thread_id, done_at)`,
+		} {
+			if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				return err
+			}
+		}
+	}
+	if v < 23 {
+		// v23: a change that reached Gmail keeps Gmail's version just after
+		// it: it is laid again only on a copy older than that
+		// (ensureQueueSchema below adds it, and the table, if a build from
+		// between two steps left either out)
+		if _, err := db.Exec(`ALTER TABLE mail_done ADD COLUMN version INTEGER NOT NULL DEFAULT 0`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column") && !strings.Contains(err.Error(), "no such table") {
+			return err
+		}
+	}
+	if v < 24 {
+		// v24: a change can name the messages it is for (marking read what
+		// the screen showed): those, never messages Gmail has and narada
+		// hasn't downloaded yet
+		if _, err := db.Exec(`ALTER TABLE mail_actions ADD COLUMN messages TEXT NOT NULL DEFAULT '[]'`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column") && !strings.Contains(err.Error(), "no such table") {
+			return err
+		}
+	}
+	if v < 25 {
+		// v25: a change that reached Gmail keeps the messages it named
+		// (when it named them), so laying it on a newer copy again touches
+		// only those, never a reply that came after
+		if _, err := db.Exec(`ALTER TABLE mail_done ADD COLUMN messages TEXT NOT NULL DEFAULT '[]'`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column") && !strings.Contains(err.Error(), "no such table") {
+			return err
+		}
+	}
+	if err := ensureQueueSchema(db); err != nil {
+		return err
+	}
 	_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version=%d`, schemaVersion))
 	return err
+}
+
+// ensureQueueSchema makes sure everything the work queues need exists,
+// whatever version a database says it is at (a build from between two
+// steps may have marked it upgraded without one of them). Each statement
+// does nothing when its table, index or column is already there.
+func ensureQueueSchema(db *sql.DB) error {
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS mail_pending (account TEXT NOT NULL, thread_id TEXT NOT NULL, seq INTEGER NOT NULL,
+		  notify INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, thread_id))`,
+		`ALTER TABLE mail_pending ADD COLUMN tries INTEGER NOT NULL DEFAULT 0`,
+		`CREATE TABLE IF NOT EXISTS mail_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, op TEXT NOT NULL,
+		  threads TEXT NOT NULL, add_labels TEXT NOT NULL DEFAULT '[]', remove_labels TEXT NOT NULL DEFAULT '[]',
+		  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, batch INTEGER NOT NULL DEFAULT 0,
+		  created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued', error TEXT NOT NULL DEFAULT '', done_count INTEGER NOT NULL DEFAULT 0)`,
+		`ALTER TABLE mail_actions ADD COLUMN before TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE mail_actions ADD COLUMN messages TEXT NOT NULL DEFAULT '[]'`,
+		`CREATE TABLE IF NOT EXISTS mail_done (account TEXT NOT NULL, thread_id TEXT NOT NULL, op TEXT NOT NULL,
+		  add_labels TEXT NOT NULL DEFAULT '[]', remove_labels TEXT NOT NULL DEFAULT '[]', done_at INTEGER NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS mail_done_thread ON mail_done(account, thread_id, done_at)`,
+		`ALTER TABLE mail_done ADD COLUMN version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE mail_done ADD COLUMN messages TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE outbox ADD COLUMN maybe_sent INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE outbox ADD COLUMN claim TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE threads ADD COLUMN version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE accounts ADD COLUMN mail_progress INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE accounts ADD COLUMN chat_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE accounts ADD COLUMN mail_wait TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -326,14 +474,21 @@ type Account struct {
 	MailSynced int64  `json:"mail_synced"`
 	ChatSynced int64  `json:"chat_synced"`
 	LastError  string `json:"last_error,omitempty"`
-	MyName     string `json:"my_name,omitempty"` // WhatsApp: your profile name
+	// MailProgress: when a sync last got the newest mail in (older changed
+	// threads may still be downloading); ChatError: chat's own last error
+	MailProgress int64  `json:"mail_progress,omitempty"`
+	ChatError    string `json:"chat_error,omitempty"`
+	// MailWait: why mail is waiting (a passing reason: it goes on by
+	// itself); not an error
+	MailWait string `json:"mail_wait,omitempty"`
+	MyName   string `json:"my_name,omitempty"` // WhatsApp: your profile name
 }
 
 // Accounts are the Google accounts (WhatsApp is apart: WhatsApp()).
 func (s *Store) Accounts() ([]Account, error) { return s.accounts(KindGoogle) }
 
 func (s *Store) accounts(kind string) ([]Account, error) {
-	rows, err := s.db.Query(`SELECT name,email,chat,history_id,chat_user,mail_synced,chat_synced,last_error,my_name FROM accounts WHERE kind=? ORDER BY position, name`, kind)
+	rows, err := s.db.Query(`SELECT name,email,chat,history_id,chat_user,mail_synced,chat_synced,last_error,my_name,mail_progress,chat_error,mail_wait FROM accounts WHERE kind=? ORDER BY position, name`, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +496,7 @@ func (s *Store) accounts(kind string) ([]Account, error) {
 	var out []Account
 	for rows.Next() {
 		var a Account
-		if err := rows.Scan(&a.Name, &a.Email, &a.Chat, &a.HistoryID, &a.ChatUser, &a.MailSynced, &a.ChatSynced, &a.LastError, &a.MyName); err != nil {
+		if err := rows.Scan(&a.Name, &a.Email, &a.Chat, &a.HistoryID, &a.ChatUser, &a.MailSynced, &a.ChatSynced, &a.LastError, &a.MyName, &a.MailProgress, &a.ChatError, &a.MailWait); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -399,7 +554,7 @@ func (s *Store) Account(name string) (Account, error) {
 
 func (s *Store) AddAccount(a Account) error {
 	_, err := s.exec(`INSERT INTO accounts(name,email,chat,position) VALUES(?,?,?,(SELECT COALESCE(MAX(position),0)+1 FROM accounts))
-	  ON CONFLICT(name) DO UPDATE SET email=excluded.email, chat=excluded.chat`, a.Name, a.Email, a.Chat)
+	  ON CONFLICT(name) DO UPDATE SET email=CASE WHEN excluded.email='' THEN accounts.email ELSE excluded.email END, chat=excluded.chat`, a.Name, a.Email, a.Chat)
 	return err
 }
 
@@ -411,7 +566,8 @@ func (s *Store) RemoveAccount(name string) error {
 	defer tx.Rollback()
 	for _, t := range []string{"accounts WHERE name=?", "threads WHERE account=?", "messages WHERE account=?", "messages_fts WHERE account=?",
 		"section_threads WHERE account=?", "contacts WHERE account=?", "labels WHERE account=?", "spaces WHERE account=?",
-		"chat_messages WHERE account=?", "users WHERE account=?", "notified WHERE account=?"} {
+		"chat_messages WHERE account=?", "users WHERE account=?", "notified WHERE account=?",
+		"mail_pending WHERE account=?", "mail_actions WHERE account=?", "backfill WHERE account=?"} {
 		if _, err := tx.Exec("DELETE FROM "+t, name); err != nil {
 			return err
 		}
@@ -419,18 +575,48 @@ func (s *Store) RemoveAccount(name string) error {
 	return s.commit(tx)
 }
 
+// SetHistoryID moves an account's place in Gmail's change feed on,
+// without saying it is all fetched (SetHistory says that).
+func (s *Store) SetHistoryID(account, historyID string) error {
+	_, err := s.exec(`UPDATE accounts SET history_id=? WHERE name=?`, historyID, account)
+	return err
+}
+
 func (s *Store) SetHistory(account, historyID string) error {
-	_, err := s.exec(`UPDATE accounts SET history_id=?, mail_synced=?, last_error='' WHERE name=?`, historyID, now(), account)
+	_, err := s.exec(`UPDATE accounts SET history_id=?, mail_synced=?, last_error='', mail_wait='' WHERE name=?`, historyID, now(), account)
+	return err
+}
+
+// SetMailWait says why mail waits (a passing reason; "" clears it).
+func (s *Store) SetMailWait(account, why string) error {
+	_, err := s.exec(`UPDATE accounts SET mail_wait=?, last_error=CASE WHEN ?<>'' THEN '' ELSE last_error END WHERE name=?`, why, why, account)
+	return err
+}
+
+// SetMailProgress says a mail sync got the newest mail in (older changes
+// may still be downloading): the account counts as synced, with no error.
+func (s *Store) SetMailProgress(account string) error {
+	_, err := s.exec(`UPDATE accounts SET mail_progress=?, last_error='', mail_wait='' WHERE name=?`, now(), account)
+	return err
+}
+
+// LastSynced is when the account's mail was last up to date with its
+// newest mail (all of it, or the newest with older still coming).
+func (a Account) LastSynced() int64 { return max(a.MailSynced, a.MailProgress) }
+
+// SetChatError keeps chat's own error (mail's stays apart; "" clears it).
+func (s *Store) SetChatError(account, msg string) error {
+	_, err := s.exec(`UPDATE accounts SET chat_error=? WHERE name=?`, msg, account)
 	return err
 }
 
 func (s *Store) SetChatSynced(account, chatUser string) error {
-	_, err := s.exec(`UPDATE accounts SET chat_synced=?, chat_user=CASE WHEN ?='' THEN chat_user ELSE ? END WHERE name=?`, now(), chatUser, chatUser, account)
+	_, err := s.exec(`UPDATE accounts SET chat_synced=?, chat_error='', chat_user=CASE WHEN ?='' THEN chat_user ELSE ? END WHERE name=?`, now(), chatUser, chatUser, account)
 	return err
 }
 
 func (s *Store) SetError(account, msg string) error {
-	_, err := s.exec(`UPDATE accounts SET last_error=? WHERE name=?`, msg, account)
+	_, err := s.exec(`UPDATE accounts SET last_error=?, mail_wait=CASE WHEN ?<>'' THEN '' ELSE mail_wait END WHERE name=?`, msg, msg, account)
 	return err
 }
 
@@ -471,6 +657,8 @@ type Thread struct {
 	Participants string   `json:"participants"`
 	LastFrom     string   `json:"last_from"`
 	Count        int      `json:"messages"`
+	// Version is Gmail's history id for the thread as stored (0: unknown)
+	Version int64 `json:"-"`
 }
 
 func (t Thread) Has(label string) bool {
@@ -500,11 +688,20 @@ func (s *Store) PutThread(account string, t Thread, msgs []Message) error {
 		return err
 	}
 	defer tx.Rollback()
+	if t.Version > 0 {
+		// a copy older than the one here (it was fetched before a newer
+		// change was applied) is dropped: the newer one stays
+		var have int64
+		_ = tx.QueryRow(`SELECT version FROM threads WHERE account=? AND id=?`, account, t.ID).Scan(&have)
+		if have > t.Version {
+			return ErrOlder
+		}
+	}
 	if err := deleteThreadTx(tx, account, t.ID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO threads(account,id,subject,snippet,last_date,labels,participants,last_from,msg_count,fetched) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		account, t.ID, t.Subject, t.Snippet, t.LastDate, joinLabels(t.Labels), t.Participants, t.LastFrom, len(msgs), now()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO threads(account,id,subject,snippet,last_date,labels,participants,last_from,msg_count,fetched,version) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		account, t.ID, t.Subject, t.Snippet, t.LastDate, joinLabels(t.Labels), t.Participants, t.LastFrom, len(msgs), now(), t.Version); err != nil {
 		return err
 	}
 	for _, m := range msgs {
@@ -550,26 +747,56 @@ func (s *Store) DeleteThread(account, id string) error {
 // SetThreadLabels changes labels locally, before (or instead of) the next
 // sync, so the screen reacts at once.
 func (s *Store) SetThreadLabels(account, id string, add, remove []string) error {
-	t, err := s.Thread(account, id)
+	return s.setThread(account, id, func([]string) (add2, remove2 []string) { return add, remove })
+}
+
+// setThread writes a thread's labels and makes the same change to each of
+// its messages, as Gmail does to a thread: the two never disagree (a later
+// change worked out from the messages would otherwise bring back what the
+// thread alone lost, or lose what it alone gained).
+// change says what to add and take away, given the thread's labels as
+// they are inside the transaction (a sync storing the thread meanwhile is
+// never overwritten by labels worked out from the copy before it).
+func (s *Store) setThread(account, id string, change func(now []string) (add, remove []string)) error {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	set := map[string]bool{}
-	for _, l := range t.Labels {
-		set[l] = true
+	defer tx.Rollback()
+	var cur string
+	if err := tx.QueryRow(`SELECT labels FROM threads WHERE account=? AND id=?`, account, id).Scan(&cur); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	for _, l := range add {
-		set[l] = true
+	add, remove := change(splitLabels(cur))
+	labels := ChangeLabels(splitLabels(cur), add, remove)
+	if _, err := tx.Exec(`UPDATE threads SET labels=? WHERE account=? AND id=?`, joinLabels(labels), account, id); err != nil {
+		return err
 	}
-	for _, l := range remove {
-		delete(set, l)
+	if len(add) > 0 || len(remove) > 0 {
+		rows, err := tx.Query(`SELECT id, labels FROM messages WHERE account=? AND thread_id=?`, account, id)
+		if err != nil {
+			return err
+		}
+		type msg struct{ id, labels string }
+		var ms []msg
+		for rows.Next() {
+			var m msg
+			if rows.Scan(&m.id, &m.labels) == nil {
+				ms = append(ms, m)
+			}
+		}
+		rows.Close()
+		for _, m := range ms {
+			if _, err := tx.Exec(`UPDATE messages SET labels=? WHERE account=? AND id=?`,
+				joinLabels(ChangeLabels(splitLabels(m.labels), add, remove)), account, m.id); err != nil {
+				return err
+			}
+		}
 	}
-	var labels []string
-	for l := range set {
-		labels = append(labels, l)
-	}
-	_, err = s.exec(`UPDATE threads SET labels=? WHERE account=? AND id=?`, joinLabels(labels), account, id)
-	return err
+	return s.commit(tx)
 }
 
 const threadCols = `account,id,subject,snippet,last_date,labels,participants,last_from,msg_count`
@@ -621,6 +848,11 @@ func (s *Store) FindThread(id string) (Thread, error) {
 }
 
 var ErrNotFound = errors.New("not found")
+
+// ErrOlder: a downloaded copy was older than the one here and was not
+// stored; the thread must be downloaded again (it may carry messages the
+// copy here lacks).
+var ErrOlder = errors.New("an older copy than the one here")
 
 type ThreadQuery struct {
 	Accounts []string // empty: all
@@ -1029,6 +1261,16 @@ type ChatMessage struct {
 	Ticks      int        `json:"ticks,omitempty"` // WhatsApp, yours: 1 sent, 2 delivered, 3 read
 	Starred    bool       `json:"starred,omitempty"`
 	Pinned     bool       `json:"pinned,omitempty"` // WhatsApp: pinned in its chat, for everyone
+	// Tags: WhatsApp, who each "@number" in the text is (filled by WithTags
+	// for JSON output; the text keeps the numbers)
+	Tags []Tag `json:"tags,omitempty"`
+}
+
+// Tag is one person tagged in a WhatsApp message.
+type Tag struct {
+	Number string `json:"number"`
+	Name   string `json:"name,omitempty"` // "" when nobody here is known by it
+	You    bool   `json:"you,omitempty"`  // the user themself
 }
 
 // Ticks of a message of yours that only exists here so far: it shows in
@@ -1343,15 +1585,47 @@ type ChatHit struct {
 // SearchChat finds chat messages whose text or sender contains every word
 // of the query, newest first.
 func (s *Store) SearchChat(accounts []string, query string, limit int, space string) ([]ChatHit, error) {
-	words := strings.Fields(strings.ToLower(query))
+	var words []string
+	for _, w := range strings.Fields(strings.ToLower(query)) {
+		if w = strings.TrimLeft(w, "@"); w != "" { // "@Sneha", as a tag reads, is Sneha
+			words = append(words, w)
+		}
+	}
 	if len(words) == 0 {
 		return nil, nil
 	}
+	var waNames map[string]string // only when WhatsApp is searched: it reads every sender's name
+	if strings.Contains(space, "@") || slices.Contains(accounts, WhatsAppAccount) {
+		waNames, _ = s.WhatsAppNames()
+	}
+	waJIDs := make([]string, 0, len(waNames))
+	for j := range waNames {
+		waJIDs = append(waJIDs, j)
+	}
+	slices.Sort(waJIDs) // the same 20 every time
 	var where []string
 	var args []any
-	for _, w := range words {
-		where = append(where, "(LOWER(c.text) LIKE ? OR LOWER(c.sender_name) LIKE ?)")
+	tagged := make([]map[string]bool, len(words)) // per word: the numbers of people whose name has it
+	for wi, w := range words {
+		// a WhatsApp tag holds a number: a name also finds messages tagging
+		// them, by the names the screen shows (saved, or their own)
+		tagged[wi] = map[string]bool{}
+		var tags []string
+		for _, j := range waJIDs {
+			n := waNames[j]
+			if len(tags) < 20 && strings.Contains(strings.ToLower(strings.TrimPrefix(n, "~")), w) && strings.HasSuffix(j, "@s.whatsapp.net") {
+				d := strings.TrimSuffix(j, "@s.whatsapp.net")
+				tagged[wi][d] = true
+				tags = append(tags, "%@"+d+"%")
+			}
+		}
+		or := "LOWER(c.text) LIKE ? OR LOWER(c.sender_name) LIKE ?"
 		args = append(args, "%"+w+"%", "%"+w+"%")
+		for _, t := range tags {
+			or += " OR (c.account='" + WhatsAppAccount + "' AND c.text LIKE ?)"
+			args = append(args, t)
+		}
+		where = append(where, "("+or+")")
 	}
 	if space != "" {
 		where = append(where, "c.space=?")
@@ -1362,8 +1636,8 @@ func (s *Store) SearchChat(accounts []string, query string, limit int, space str
 		for _, a := range accounts {
 			args = append(args, a)
 		}
-	} else {
-		where = append(where, "a.kind='google'")
+	} else if space == "" {
+		where = append(where, "a.kind='google'") // one chat: whatever its account
 	}
 	args = append(args, limit)
 	rows, err := s.db.Query(`SELECT c.account,c.name,c.space,c.thread,c.sender,c.sender_name,c.text,c.created, c.sender=a.chat_user, sp.display_name, sp.type
@@ -1381,6 +1655,9 @@ func (s *Store) SearchChat(accounts []string, query string, limit int, space str
 			return nil, err
 		}
 		h.SpaceTitle, h.SpaceType = title.String, typ.String
+		if !hitsEveryWord(h.ChatMessage, words, tagged) {
+			continue // matched only a number that starts like a tagged person's
+		}
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -1416,26 +1693,29 @@ func (s *Store) ResetDMTitles(account string) error {
 	return err
 }
 
-// MentionCounts: per chat, unread messages that mention you (@name).
+// MentionCounts: per chat, unread messages that mention you: "@" and your
+// name (or, on WhatsApp, your number) as a whole word, not the start of a
+// longer one ("@Priyanka" isn't "@Priya").
 func (s *Store) MentionCounts(account, name string) map[string]int {
 	out := map[string]int{}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return out
 	}
-	rows, err := s.db.Query(`SELECT c.space, COUNT(*) FROM chat_messages c JOIN spaces s ON s.account=c.account AND s.name=c.space
+	like := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(name))
+	rows, err := s.db.Query(`SELECT c.space, c.text FROM chat_messages c JOIN spaces s ON s.account=c.account AND s.name=c.space
 	  JOIN accounts a ON a.name=c.account
-	  WHERE c.account=? AND c.created>s.last_read AND c.sender<>a.chat_user AND LOWER(c.text) LIKE ? GROUP BY c.space`,
-		account, "%@"+strings.ToLower(name)+"%")
+	  WHERE c.account=? AND c.created>s.last_read AND c.sender<>a.chat_user AND LOWER(c.text) LIKE ? ESCAPE '\'`,
+		account, "%@"+like+"%")
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
+	whole := regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}\p{M}_.@])@` + regexp.QuoteMeta(name) + `($|[^\p{L}\p{N}\p{M}_])`)
 	for rows.Next() {
-		var sp string
-		var n int
-		if rows.Scan(&sp, &n) == nil {
-			out[sp] = n
+		var sp, text string
+		if rows.Scan(&sp, &text) == nil && whole.MatchString(text) {
+			out[sp]++
 		}
 	}
 	return out
@@ -2126,4 +2406,179 @@ func (s *Store) Mark(letter string) (place, section int, item string, ok bool, e
 		return 0, 0, "", false, nil
 	}
 	return place, section, item, err == nil, err
+}
+
+// reWATag is a tag in a WhatsApp text: "@" and a phone number or hidden
+// id, starting the text or after a space, bracket or quote (not inside a
+// link or an address: example.com/@…, ops@…).
+var reWATag = regexp.MustCompile(`(^|[\s(\[{"'“‘«])@(\d{7,15})\b`)
+
+// HiddenTags is each tag in stored WhatsApp texts that isn't a phone number
+// anyone here has (a hidden id WhatsApp hadn't matched to a number when it
+// came), at most limit of them.
+func (s *Store) HiddenTags(limit int) ([]string, error) {
+	known := map[string]bool{}
+	for _, q := range []string{`SELECT id FROM users WHERE account='` + WhatsAppAccount + `'`,
+		`SELECT jid FROM whatsapp_members`, `SELECT name FROM spaces WHERE account='` + WhatsAppAccount + `'`,
+		`SELECT chat_user FROM accounts WHERE name='` + WhatsAppAccount + `'`} {
+		rows, err := s.db.Query(q)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var j string
+			if rows.Scan(&j) == nil && strings.HasSuffix(j, "@s.whatsapp.net") {
+				known[strings.TrimSuffix(j, "@s.whatsapp.net")] = true
+			}
+		}
+		rows.Close()
+	}
+	// newest first: ids that never resolve (people who aren't anyone's
+	// contact) pile up at the old end and never crowd out new ones
+	rows, err := s.db.Query(`SELECT text FROM chat_messages WHERE account=? AND text GLOB '*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9]*' ORDER BY created DESC`, WhatsAppAccount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	var out []string
+	for rows.Next() && len(out) < limit {
+		var t string
+		if rows.Scan(&t) != nil {
+			continue
+		}
+		for _, m := range reWATag.FindAllStringSubmatch(t, -1) {
+			if d := m[2]; !known[d] && !seen[d] && len(out) < limit {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// RenameTags rewrites tags in stored WhatsApp texts (hidden id → phone
+// number), whole tags only; how many messages changed.
+func (s *Store) RenameTags(to map[string]string) (int, error) {
+	if len(to) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT space, name, text FROM chat_messages WHERE account=? AND text GLOB '*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9]*'`, WhatsAppAccount)
+	if err != nil {
+		return 0, err
+	}
+	type row struct{ space, name, text string }
+	var change []row
+	for rows.Next() {
+		var r row
+		if rows.Scan(&r.space, &r.name, &r.text) != nil {
+			continue
+		}
+		t := reWATag.ReplaceAllStringFunc(r.text, func(m string) string {
+			sub := reWATag.FindStringSubmatch(m)
+			if pn := to[sub[2]]; pn != "" {
+				return sub[1] + "@" + pn
+			}
+			return m
+		})
+		if t != r.text {
+			r.text = t
+			change = append(change, r)
+		}
+	}
+	rows.Close()
+	for _, r := range change {
+		if _, err := tx.Exec(`UPDATE chat_messages SET text=? WHERE account=? AND name=?`, r.text, WhatsAppAccount, r.name); err != nil {
+			return 0, err
+		}
+	}
+	return len(change), tx.Commit()
+}
+
+// TagName is what to call the person behind a WhatsApp tag's number: you
+// (as the reader calls you) for your own number, the name saved for them
+// or theirs (without its ~), "" when none is known.
+func TagName(names map[string]string, me, you, digits string) string {
+	if digits == me && me != "" {
+		return you
+	}
+	return strings.TrimPrefix(names[digits+"@s.whatsapp.net"], "~")
+}
+
+// NameTags writes a WhatsApp text's tags by name (TagName; a name's spaces
+// become no-break spaces, so it reads, wraps and is marked as one tag); a
+// tag nobody is known by keeps its number.
+func NameTags(text string, names map[string]string, me, you string) string {
+	if (len(names) == 0 && me == "") || !strings.Contains(text, "@") {
+		return text
+	}
+	return reWATag.ReplaceAllStringFunc(text, func(t string) string {
+		sub := reWATag.FindStringSubmatch(t)
+		name := TagName(names, me, you, sub[2])
+		if name == "" {
+			return t
+		}
+		return sub[1] + "@" + strings.ReplaceAll(name, " ", "\u00a0")
+	})
+}
+
+// TagNamer is NameTags with the names and your number read once, for
+// printing many messages.
+func (s *Store) TagNamer(you string) func(string) string {
+	names, _ := s.WhatsAppNames()
+	me := ""
+	if wa, ok := s.WhatsApp(); ok {
+		me = strings.TrimSuffix(wa.ChatUser, "@s.whatsapp.net")
+	}
+	// printed text: plain spaces in names (the screen's no-break ones
+	// are for wrapping)
+	return func(text string) string { return strings.ReplaceAll(NameTags(text, names, me, you), "\u00a0", " ") }
+}
+
+// WithTags fills in who each WhatsApp message's tags are.
+func (s *Store) WithTags(msgs []ChatMessage) {
+	names, _ := s.WhatsAppNames()
+	me := ""
+	if wa, ok := s.WhatsApp(); ok {
+		me = strings.TrimSuffix(wa.ChatUser, "@s.whatsapp.net")
+	}
+	for i, m := range msgs {
+		if m.Account != WhatsAppAccount && !strings.Contains(m.Space, "@") {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, sub := range reWATag.FindAllStringSubmatch(m.Text, -1) {
+			if d := sub[2]; !seen[d] {
+				seen[d] = true
+				msgs[i].Tags = append(msgs[i].Tags, Tag{Number: d, Name: TagName(names, me, "", d), You: d == me && me != ""})
+			}
+		}
+	}
+}
+
+// hitsEveryWord: each word is in the text or the sender's name, or names
+// someone tagged in it (a whole tag, not a longer number starting alike).
+func hitsEveryWord(m ChatMessage, words []string, tagged []map[string]bool) bool {
+	text, from := strings.ToLower(m.Text), strings.ToLower(m.SenderName)
+	for i, w := range words {
+		if strings.Contains(text, w) || strings.Contains(from, w) {
+			continue
+		}
+		found := false
+		for _, sub := range reWATag.FindAllStringSubmatch(m.Text, -1) {
+			if tagged[i][sub[2]] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

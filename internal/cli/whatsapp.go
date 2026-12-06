@@ -106,6 +106,7 @@ func whatsApp(a *app.App, args []string) error {
 		if *asJSON {
 			return printJSON(out)
 		}
+		named := a.Store.TagNamer("you")
 		for _, s := range out {
 			n := "  "
 			if s.Unread > 0 {
@@ -121,7 +122,7 @@ func whatsApp(a *app.App, args []string) error {
 			if s.Blocked {
 				marks += " ⊘"
 			}
-			fmt.Printf("%s %-8s %-24.24s %s  [%s]%s\n", n, When(s.LastActive), SpaceTitle(s), oneLine(s.LastText, 60), s.Name, marks)
+			fmt.Printf("%s %-8s %-24.24s %s  [%s]%s\n", n, When(s.LastActive), SpaceTitle(s), oneLine(named(s.LastText), 60), s.Name, marks)
 		}
 		return nil
 	case "read", "show":
@@ -148,7 +149,7 @@ func whatsApp(a *app.App, args []string) error {
 		}
 		if *mark {
 			startWhatsApp(ctx, a)
-			if err := a.MarkSpaceRead(ctx, sp.Account, sp.Name); err != nil {
+			if err := a.MarkSpaceReadUpTo(ctx, sp.Account, sp.Name, newestTime(msgs)); err != nil {
 				return err
 			}
 		}
@@ -156,15 +157,17 @@ func whatsApp(a *app.App, args []string) error {
 			if msgs == nil {
 				msgs = []store.ChatMessage{}
 			}
+			a.Store.WithTags(msgs)
 			return printJSON(map[string]any{"chat": sp, "messages": msgs})
 		}
+		named := a.Store.TagNamer("you")
 		fmt.Printf("%s\n\n", SpaceTitle(sp))
 		for _, m := range msgs {
 			who := m.SenderName
 			if m.Mine {
 				who = "you"
 			}
-			fmt.Printf("%s  %s  [%s]\n%s\n", who, When(m.Created), m.Name, m.Text)
+			fmt.Printf("%s  %s  [%s]\n%s\n", who, When(m.Created), m.Name, named(m.Text))
 			for i, f := range m.Files {
 				fmt.Printf("  file %d: %s (%s): narada whatsapp save %s %d\n", i+1, f.Name, app.HumanSize(f.Size), m.Name, i+1)
 			}
@@ -276,14 +279,16 @@ func whatsApp(a *app.App, args []string) error {
 			if msgs == nil {
 				msgs = []store.ChatMessage{}
 			}
+			a.Store.WithTags(msgs)
 			return printJSON(msgs)
 		}
+		named := a.Store.TagNamer("you")
 		for _, m := range msgs {
 			chat := m.Space
 			if sp, err := a.Store.Space(store.WhatsAppAccount, m.Space); err == nil {
 				chat = SpaceTitle(sp)
 			}
-			fmt.Printf("★ %s · %s  %s  [%s]\n%s\n\n", chat, m.SenderName, When(m.Created), m.Name, m.Text)
+			fmt.Printf("★ %s · %s  %s  [%s]\n%s\n\n", chat, m.SenderName, When(m.Created), m.Name, named(m.Text))
 		}
 		return nil
 	case "status":
@@ -338,10 +343,11 @@ func whatsApp(a *app.App, args []string) error {
 		if len(groups) == 0 {
 			fmt.Println("no status updates in the last day (they arrive while narada is online)")
 		}
+		named := a.Store.TagNamer("you")
 		for _, g := range groups {
 			fmt.Printf("%s\n", g.Name)
 			for _, m := range g.Items {
-				fmt.Printf("  %s  [%s]\n  %s\n", When(m.Created), m.Name, strings.ReplaceAll(m.Text, "\n", "\n  "))
+				fmt.Printf("  %s  [%s]\n  %s\n", When(m.Created), m.Name, strings.ReplaceAll(named(m.Text), "\n", "\n  "))
 			}
 			fmt.Println()
 		}
@@ -738,4 +744,13 @@ func startWhatsApp(ctx context.Context, a *app.App) bool {
 		fmt.Fprintln(os.Stderr, "narada: WhatsApp:", err)
 	}
 	return ok
+}
+
+// newestTime is when the newest of these messages was sent (0: none).
+func newestTime(msgs []store.ChatMessage) int64 {
+	var t int64
+	for _, m := range msgs {
+		t = max(t, m.Created)
+	}
+	return t
 }

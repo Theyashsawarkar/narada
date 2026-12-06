@@ -55,6 +55,30 @@ behaviour only through the `@narada-*` options and config.toml.
   entry; releases are tags (`vX.Y.Z`) with `Version` in internal/app/app.go
   and `pkgver` in packaging/arch/PKGBUILD bumped to match.
 - `make check` must pass (vet, gofmt, ShellCheck, tests, site check).
+  It also builds `bin/narada`, which is the installed narada (kosha links
+  `~/.local/bin/narada` to it): the tmux bar's `narada status` and the
+  daemon run it and migrate the user's live database. So a schema step
+  (`migrate` in internal/store/store.go) never changes once anything was
+  built with it: add a new step instead. `ensureQueueSchema` heals what a
+  build from between steps left out; keep it up to date when adding
+  queue tables or columns. `make race` runs the race detector (about
+  half an hour).
+- **Labels: a thread and its messages never disagree** (ADR 13). Change
+  thread labels only through `Store.SetThreadLabels` / `SetThreadLabelsTo`
+  (they change every message too, in one transaction) or, for some
+  messages, `SetMessagesLabels` / `SetEachMessageLabels` (the thread is
+  worked out by `ThreadLabelsFrom`); never `UPDATE threads SET labels`
+  alone. Marking read what was shown goes by message id
+  (`app.MarkShownRead`), never `threads.modify`; a change made on the
+  screen first records `app.SnapshotLabels` for its put-back.
+- **What you see is seen** lives in `internal/tui/seen.go`: only rows you
+  went to (a key or click, not a list that moved), only what is drawn,
+  nothing under a popup or in an unfocused terminal or hidden tmux pane.
+  An action that removes or brings back rows must leave `userMoved` false
+  (see `Model.run`). WhatsApp statuses are never marked seen.
+- Gmail's untrash doesn't put mail back in the inbox: untrash is untrash
+  plus the INBOX label. The fake Google behaves like Gmail; when Google's
+  documentation and the fake disagree, fix the fake.
 - Test against the fake Google (`NARADA_HOME`, `NARADA_GOOGLE_URL`), never
   a real account. Drive the screen in a throwaway tmux server:
   `tmux -L t -f /dev/null new -d -s o -x 150 -y 40 "env -u TMUX narada demo"`,

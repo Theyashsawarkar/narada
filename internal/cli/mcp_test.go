@@ -117,6 +117,11 @@ func TestDaemonDrainsOnSIGTERM(t *testing.T) {
 	defer a.Close()
 	a.Config.UndoSeconds, a.Config.Notify = 0, false
 	_ = a.Store.AddAccount(store.Account{Name: "work", Chat: true})
+	// the thread the agent replies to is here before the daemon starts
+	// (this test is about the drain, not about racing the first sync)
+	if _, errs := a.SyncAll(context.Background()); len(errs) > 0 {
+		t.Fatal(errs)
+	}
 	done := make(chan error, 1)
 	go func() { done <- daemon(a, nil) }()
 	path := sock.Path()

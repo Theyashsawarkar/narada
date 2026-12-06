@@ -13,6 +13,7 @@ import (
 
 	"github.com/Theyashsawarkar/narada/internal/chatfmt"
 	"github.com/Theyashsawarkar/narada/internal/config"
+	"github.com/Theyashsawarkar/narada/internal/google"
 	"github.com/Theyashsawarkar/narada/internal/mime"
 	"github.com/Theyashsawarkar/narada/internal/store"
 	"github.com/Theyashsawarkar/narada/internal/whatsapp"
@@ -137,7 +138,7 @@ func (a *App) showPending(id int64, account, kind string, out store.Outgoing) {
 		files = append(files, store.ChatFile{Name: name, Type: f.Type})
 	}
 	if kind == "whatsapp" {
-		a.queueWhatsAppReads(out.Space) // answering a chat reads it, as on the phone
+		a.queueWhatsAppReads(out.Space, 0) // answering a chat reads it, as on the phone
 		_ = a.Store.PutSpace(store.Space{Account: account, Name: out.Space, DisplayName: a.waChatName(out.Space, out.SpaceName),
 			Type: waType(out.Space), LastActive: t})
 	}
@@ -333,8 +334,45 @@ func (a *App) Decline(id int64) error {
 	return err
 }
 
+// AfterCancel says what a cancelled send means: nothing went, or (an
+// earlier try may have reached Gmail before its answer was lost) check.
+func (a *App) AfterCancel(id int64) string {
+	it, err := a.Store.OutboxItem(id)
+	if err == nil && strings.HasPrefix(it.Error, "unchecked:") {
+		return "an earlier try may have gone (Gmail couldn't be asked): check Sent"
+	}
+	if err == nil && it.Kind != "mail" && a.Store.MaybeSent(id) {
+		// a chat message can't be looked up the way a mail is
+		return "an earlier try may have gone: check the chat"
+	}
+	// a mail tried before was looked up in Gmail by Cancel (not there);
+	// a try refused, slowed down or never sent never went
+	return "nothing was sent"
+}
+
 // Cancel stops a queued send during its undo window.
 func (a *App) Cancel(id int64) error {
+	unchecked := false
+	// a mail tried before may already be in Gmail (its answer lost): look
+	// before calling it cancelled, so "nothing was sent" is never a lie
+	if it, err := a.Store.OutboxItem(id); err == nil && it.Status == store.StatusQueued && it.Kind == "mail" &&
+		it.Out.MessageID != "" && a.Store.OutboxAttempts(id) > 0 {
+		checked := false
+		if c, err := a.Client(it.Account); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			got, err := c.SentWithID(ctx, it.Out.MessageID)
+			cancel()
+			if err == nil && got != "" {
+				_ = a.Store.FinishOutbox(id, store.StatusSent, "", got)
+				return fmt.Errorf("too late: #%d went (an earlier try reached Gmail)", id)
+			}
+			checked = err == nil
+		}
+		if !checked && a.Store.MaybeSent(id) {
+			// Gmail couldn't be asked: say so, once it is cancelled
+			unchecked = true
+		}
+	}
 	ok, err := a.Store.Transition(id, store.StatusQueued, store.StatusCancelled, 0)
 	if err != nil {
 		return err
@@ -342,12 +380,18 @@ func (a *App) Cancel(id int64) error {
 	if !ok {
 		it, err := a.Store.OutboxItem(id)
 		if err != nil {
-			return err
+			return fmt.Errorf("no outbox #%d (narada outbox lists them)", id)
 		}
-		if it.Status == store.StatusApproval {
+		switch it.Status {
+		case store.StatusApproval:
 			return a.Decline(id)
+		case store.StatusCancelled, store.StatusDeclined:
+			return fmt.Errorf("#%d is already %s", id, it.Status)
 		}
 		return fmt.Errorf("too late: #%d is %s", id, it.Status)
+	}
+	if unchecked {
+		_ = a.Store.NoteOutbox(id, "unchecked: an earlier try may have gone")
 	}
 	if it, err := a.Store.OutboxItem(id); err == nil {
 		a.dropFiles(it.Out.Files)
@@ -361,10 +405,12 @@ func (a *App) Cancel(id int64) error {
 // atomic, so each is sent once even when two processes deliver.
 func (a *App) DeliverDue(ctx context.Context) []store.OutboxItem {
 	_ = a.Store.RecoverSending()
+	_ = a.Store.RecoverMailActions() // stale ones become due: the flush below takes them
 	a.fetchAsked(ctx)
 	a.flushWhatsAppReads(ctx)
 	a.flushWhatsAppReactions(ctx)
 	a.flushWhatsAppActions(ctx)
+	a.startMailActions(ctx)
 	due, err := a.Store.DueOutbox()
 	if err != nil {
 		return nil
@@ -374,17 +420,78 @@ func (a *App) DeliverDue(ctx context.Context) []store.OutboxItem {
 		if it.Kind == "whatsapp" && !a.WhatsAppOnline() {
 			continue // the process that holds WhatsApp sends it
 		}
-		ok, err := a.Store.Transition(it.ID, store.StatusQueued, store.StatusSending, 0)
+		// claimed now, only if still due (another narada may have tried it
+		// and put it back to wait), and then worked from the row as it is
+		// now: its Message-ID, its tries (never an older copy of it)
+		token, ok, err := a.Store.ClaimDue(it.ID)
 		if err != nil || !ok {
 			continue
 		}
-		result, err := a.deliver(ctx, it)
+		if fresh, err := a.Store.OutboxItem(it.ID); err == nil {
+			it = fresh
+		} else {
+			continue
+		}
+		// while it sends (a big upload takes minutes) its claim stays
+		// fresh, so no other narada takes it for one a dead process left
+		beat := time.NewTicker(sendHeartbeat)
+		stopBeat, beatDone := make(chan struct{}), make(chan struct{})
+		go func(id int64) {
+			defer close(beatDone)
+			for {
+				select {
+				case <-beat.C:
+					_ = a.Store.TouchClaim(id, token) // and takes it back if it was taken for dead
+				case <-stopBeat:
+					return
+				}
+			}
+		}(it.ID)
+		mine := func() bool { return a.Store.TouchClaim(it.ID, token) && a.Store.StillMine(it.ID, token) }
+		result, err := a.deliver(ctx, it, mine)
+		beat.Stop()
+		close(stopBeat)
+		<-beatDone // no heartbeat lands after this send is put back or ended
+		if errors.Is(err, errTakenOver) {
+			continue // another narada has it now: nothing went from here
+		}
+		if err != nil && ctx.Err() == nil {
+			if mayHaveGone(err) {
+				_ = a.Store.MarkMaybeSent(it.ID) // kept, whatever later tries say
+			}
+			if at, why, again := a.retryLater(ctx, it, err); again {
+				// a passing failure: it goes again by itself, still ◷
+				tries := a.Store.OutboxAttempts(it.ID) + 1
+				if google.IsAuthExpired(err) {
+					tries-- // waiting for a sign-in isn't a try
+				}
+				a.Store.RetryClaim(it.ID, token, tries, at.UnixMilli(), why)
+				it.Status, it.SendAt, it.Error = store.StatusQueued, at.UnixMilli(), why
+				if it.Origin == OriginAgent {
+					a.LogAgent("deliver #%d retry at %s: %s", it.ID, at.Format("15:04:05"), why)
+				}
+				continue // not done: it goes again
+			} else if why != "" {
+				err = errors.New(why)
+			}
+		}
+		if err != nil && ctx.Err() != nil {
+			// we are stopping: not the send's fault, try it again next start
+			// (the request may have reached Gmail: the next try checks)
+			// (in two minutes: what was on its way lands first, and is found)
+			_ = a.Store.MarkMaybeSent(it.ID)
+			a.Store.RetryClaim(it.ID, token, a.Store.OutboxAttempts(it.ID), time.Now().Add(2*time.Minute).UnixMilli(), "")
+			continue
+		}
 		if err != nil {
-			_ = a.Store.FinishOutbox(it.ID, store.StatusFailed, err.Error(), "")
-			it.Status, it.Error = store.StatusFailed, err.Error()
+			why := a.explain(it.Account, err)
+			if !a.Store.FinishClaim(it.ID, token, store.StatusFailed, why, "") {
+				continue // no longer this claim's: its row goes on elsewhere (no ✗)
+			}
+			it.Status, it.Error = store.StatusFailed, why
 			_ = a.Store.SetTicks(it.Account, store.PendingName(it.ID), store.TickFailed)
 		} else {
-			_ = a.Store.FinishOutbox(it.ID, store.StatusSent, "", result)
+			_ = a.Store.FinishClaim(it.ID, token, store.StatusSent, "", result)
 			it.Status, it.Result = store.StatusSent, result
 			_ = a.Store.DeleteChatMessage(it.Account, store.PendingName(it.ID))
 			a.dropFiles(it.Out.Files)
@@ -402,12 +509,34 @@ func (a *App) DeliverDue(ctx context.Context) []store.OutboxItem {
 	return done
 }
 
-func (a *App) deliver(ctx context.Context, it store.OutboxItem) (string, error) {
+// errTakenOver: another narada took the send over (this one was taken for
+// dead): nothing was sent from here.
+var errTakenOver = errors.New("taken over by another narada")
+
+// sendHeartbeat is how often a send being sent renews its claim.
+var sendHeartbeat = time.Minute
+
+// deliver sends one item. mine says whether this process still holds its
+// claim: asked right before anything goes to Google.
+func (a *App) deliver(ctx context.Context, it store.OutboxItem, mine func() bool) (string, error) {
 	if it.Kind == "whatsapp" {
 		return a.deliverWhatsApp(ctx, it)
 	}
+	if it.Kind == "mail" && it.Out.MessageID == "" && !a.Store.MaybeSent(it.ID) {
+		// narada's own Message-ID first, before anything that can fail:
+		// every try after it can be checked in Gmail
+		if acc, err := a.Store.Account(it.Account); err == nil {
+			it.Out.MessageID = newMessageID(acc.Email)
+			if err := a.Store.UpdateOutgoing(it.ID, it.Out); err != nil {
+				return "", err
+			}
+		}
+	}
 	c, err := a.Client(it.Account)
 	if err != nil {
+		if _, aerr := a.Store.Account(it.Account); aerr != nil {
+			return "", permanent(err) // the account is gone: nothing to wait for
+		}
 		return "", err
 	}
 	out := it.Out
@@ -416,7 +545,10 @@ func (a *App) deliver(ctx context.Context, it store.OutboxItem) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		name, err := c.PostMessage(ctx, out.Space, out.Body, out.Thread, out.Quote, refs...)
+		if !mine() {
+			return "", errTakenOver
+		}
+		name, err := c.PostMessageOnce(ctx, sendRequestID(it), out.Space, out.Body, out.Thread, out.Quote, refs...)
 		if err != nil {
 			return "", err
 		}
@@ -437,22 +569,69 @@ func (a *App) deliver(ctx context.Context, it store.OutboxItem) (string, error) 
 		}
 		return name, nil
 	}
-	files, err := readFiles(out.Files)
-	if err != nil {
-		return "", err
-	}
 	acc, err := a.Store.Account(it.Account)
 	if err != nil {
 		return "", err
 	}
-	raw, err := mime.Build(mime.Draft{From: acc.Email, To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
-		InReplyTo: out.InReplyTo, References: out.References, Files: files})
-	if err != nil {
-		return "", err
+	// a try before this one may have reached Gmail: its tries say so, or
+	// the flag a manual retry (which starts the count over) doesn't clear
+	tried := a.Store.OutboxAttempts(it.ID) > 0 || a.Store.MaybeSent(it.ID)
+	if out.MessageID == "" && a.Store.MaybeSent(it.ID) {
+		// a try that may have reached Gmail without narada's Message-ID
+		// (an older narada): it can't be checked, so it isn't sent blindly
+		// again
+		return "", permanent(errors.New("an earlier try may have gone; check Sent before sending it again"))
 	}
-	id, err := c.Send(ctx, raw, out.ThreadID)
+	if out.MessageID == "" {
+		// narada's own Message-ID, kept for the retries
+		out.MessageID = newMessageID(acc.Email)
+		if err := a.Store.UpdateOutgoing(it.ID, out); err != nil {
+			return "", err
+		}
+	}
+	fetchedRefs := false
+	for i, f := range out.Files {
+		if f.Ref != "" && f.Path == "" {
+			got, err := a.fetchRef(f)
+			if err != nil {
+				return "", err // a passing failure goes again with the send
+			}
+			out.Files[i], fetchedRefs = got, true
+		}
+	}
+	if fetchedRefs {
+		if err := a.Store.UpdateOutgoing(it.ID, out); err != nil {
+			return "", err
+		}
+	}
+	files, err := readFiles(out.Files)
 	if err != nil {
-		return "", err
+		return "", permanent(err)
+	}
+	id := ""
+	if tried || a.Store.OutboxAttempts(it.ID) > 0 {
+		// tried before, and that try may have gone through before it
+		// failed: if Gmail has it, it went; never send it twice
+		// only an exact match counts: a looser one (same subject, same
+		// person) could take another mail for this one and lose it
+		got, err := c.SentWithID(ctx, out.MessageID)
+		if err != nil {
+			return "", err
+		}
+		id = got
+	}
+	if id == "" {
+		raw, err := mime.Build(mime.Draft{From: acc.Email, To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
+			InReplyTo: out.InReplyTo, References: out.References, Files: files, MessageID: out.MessageID})
+		if err != nil {
+			return "", permanent(err)
+		}
+		if !mine() {
+			return "", errTakenOver
+		}
+		if id, err = c.Send(ctx, raw, out.ThreadID); err != nil {
+			return "", err
+		}
 	}
 	if out.DraftID != "" {
 		_ = c.DeleteDraft(ctx, out.DraftID)
@@ -464,7 +643,9 @@ func (a *App) deliver(ctx context.Context, it store.OutboxItem) (string, error) 
 	// pull the sent message into the local copy
 	if gt, err := c.GetThread(ctx, firstNonEmpty(out.ThreadID, id)); err == nil {
 		t, msgs := convertThread(acc, gt)
-		_ = a.Store.PutThread(it.Account, t, msgs)
+		if errors.Is(a.Store.PutThread(it.Account, t, msgs), store.ErrOlder) {
+			_ = a.Store.AddPending(it.Account, []string{t.ID}, false) // fetched fresh by the next sync
+		}
 	}
 	return id, nil
 }
@@ -518,7 +699,9 @@ func (a *App) WaitFor(ctx context.Context, id int64, deliver bool, statuses ...s
 				still = true
 			}
 		}
-		if !still {
+		if !still || it.Status == store.StatusQueued && (a.Store.OutboxAttempts(id) > 0 || it.Error != "") {
+			// done, or a try failed and it waits to go again by itself:
+			// the caller says so rather than waiting the retry out
 			return it, nil
 		}
 		select {
@@ -582,8 +765,19 @@ func (a *App) AskApprovalFrom(it store.OutboxItem, env Env) {
 	if env.Get("TMUX") == "" {
 		return
 	}
+	// the popup is a new shell: it must open this narada's store, not the
+	// default one (a NARADA_HOME, a test's fake Google)
+	prefix := ""
+	for _, k := range []string{"NARADA_HOME", "NARADA_GOOGLE_URL"} {
+		if v := os.Getenv(k); v != "" {
+			prefix += k + "=" + shellQuote(v) + " "
+		}
+	}
+	if prefix != "" {
+		prefix = "env " + prefix
+	}
 	args := []string{"display-popup", "-E", "-B", "-w", "84%", "-h", "80%",
-		fmt.Sprintf("%s approve %d", shellQuote(Executable()), it.ID)}
+		fmt.Sprintf("%s%s approve %d", prefix, shellQuote(Executable()), it.ID)}
 	if pane := env.Get("TMUX_PANE"); pane != "" {
 		args = append(args[:1], append([]string{"-t", pane}, args[1:]...)...)
 	}
@@ -637,7 +831,8 @@ func (a *App) notifySending(id int64, kind string, out store.Outgoing, at time.T
 	if strings.TrimSpace(string(b)) == "cancel" {
 		if err := a.Cancel(id); err == nil {
 			a.LogAgent("cancelled #%d from the notification", id)
-			Notify("narada: cancelled", "Nothing was sent.")
+			note := a.AfterCancel(id)
+			Notify("narada: cancelled", strings.ToUpper(note[:1])+note[1:]+".")
 		}
 	}
 }

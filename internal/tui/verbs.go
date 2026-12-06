@@ -105,45 +105,27 @@ func (m *Model) redoCmd() tea.Cmd {
 	m.redos = m.redos[:len(m.redos)-1]
 	m.undos = append(m.undos, u)
 	a := m.a
+	before := map[string][]string{} // as they were, for a refusal to put back
 	for _, id := range u.ids {
+		acc := u.account
+		if t, err := a.Store.FindThread(id); err == nil {
+			acc = t.Account // the unified inbox mixes accounts
+			app.SnapshotLabels(a.Store, before, acc, id)
+		}
 		switch u.what {
 		case "archive":
-			_ = a.Store.SetThreadLabels(u.account, id, nil, []string{"INBOX"})
+			_ = a.Store.SetThreadLabels(acc, id, nil, []string{"INBOX"})
 		case "trash":
-			_ = a.Store.SetThreadLabels(u.account, id, []string{"TRASH"}, []string{"INBOX"})
+			_ = a.Store.SetThreadLabels(acc, id, []string{"TRASH"}, []string{"INBOX"})
 		case "read":
-			_ = a.Store.SetThreadLabels(u.account, id, nil, []string{"UNREAD"})
+			_ = a.Store.SetThreadLabels(acc, id, nil, []string{"UNREAD"})
 		case "unread":
-			_ = a.Store.SetThreadLabels(u.account, id, []string{"UNREAD"}, nil)
+			_ = a.Store.SetThreadLabels(acc, id, []string{"UNREAD"}, nil)
 		}
 	}
 	m.reload()
 	return m.act("redone: "+u.what, func(ctx context.Context) error {
-		for _, id := range u.ids {
-			acc := u.account
-			if t, err := a.Store.Thread(u.account, id); err == nil {
-				acc = t.Account
-			}
-			var err error
-			switch u.what {
-			case "archive":
-				err = a.Archive(ctx, acc, id)
-			case "trash":
-				err = a.Trash(ctx, acc, id)
-			case "star":
-				err = a.Star(ctx, acc, id, true)
-			case "unstar":
-				err = a.Star(ctx, acc, id, false)
-			case "read":
-				err = a.MarkRead(ctx, acc, id, true)
-			case "unread":
-				err = a.MarkRead(ctx, acc, id, false)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return mailVerbAll(app.WithLabelsBefore(ctx, before), a, u.account, u.what, u.ids)
 	})
 }
 

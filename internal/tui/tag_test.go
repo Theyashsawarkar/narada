@@ -115,10 +115,55 @@ func TestEmailIsntATag(t *testing.T) {
 
 func TestTwoPeopleOfOneNameTagTheRightOne(t *testing.T) {
 	m := tagModel(t)
-	m.tagged = map[string]string{"Dana Reyes": "919800000099"}
+	m.tagged, m.taggedIn = map[string]string{"Dana Reyes": "919800000099"}, tagGroup
 	m.input, m.back, m.tagStart = []rune("@"), 0, 0
 	m.pickTag(store.WhatsAppPerson{JID: danaJID, Name: "Dana Reyes"})
 	if string(m.input) != "@919800000011 " {
 		t.Fatalf("%q", string(m.input))
+	}
+}
+
+// A name you picked changes only as a whole name: "@Dana" picked doesn't
+// eat the start of "@Danae", and a longer picked name wins.
+func TestTagResolvesWholeNamesOnly(t *testing.T) {
+	m := tagModel(t)
+	m.tagged, m.taggedIn = map[string]string{"Dana": "919800000011", "Dana Reyes": "919800000012"}, tagGroup
+	got := m.resolveTags("@Dana, @Danae and @Dana Reyes!")
+	if got != "@919800000011, @Danae and @919800000012!" {
+		t.Fatalf("%q", got)
+	}
+}
+
+// Names picked in one chat aren't tags in another.
+func TestTagPickedInAnotherChatDoesntCount(t *testing.T) {
+	m := tagModel(t)
+	m = typeText(m, "@dana")
+	m = press(m, "enter")
+	m.spaces = []store.Space{{Account: store.WhatsAppAccount, Name: "919800000020@s.whatsapp.net", DisplayName: "Sam"}}
+	if got := m.resolveTags("hi @Dana Reyes"); got != "hi @Dana Reyes" {
+		t.Fatalf("a name from another chat became a tag: %q", got)
+	}
+}
+
+// A tag of you shows as "@You", and a chat with unread messages that tag
+// you gets the @ badge in the list.
+func TestTagOfYouShowsAndCounts(t *testing.T) {
+	m := tagModel(t)
+	st := m.a.Store
+	if err := st.AddWhatsApp("+919876500000", "919876500000@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	me := "919876500000"
+	m.waNames = nil
+	m.loadWANames()
+	if got := m.waTagged("@" + me + " can you check?"); got != "@You can you check?" {
+		t.Fatalf("%q", got)
+	}
+	st.PutChatMessages([]store.ChatMessage{{Account: store.WhatsAppAccount, Name: "TAGME1", Space: tagGroup, Sender: danaJID,
+		SenderName: "Dana Reyes", Text: "@" + me + " can you check?", Created: 4102444800000}})
+	m.mode, m.focus = modeNormal, 0
+	m.reload()
+	if n := m.mentions[store.WhatsAppAccount+"/"+tagGroup]; n != 1 {
+		t.Fatalf("mentions of you: %d (%v)", n, m.mentions)
 	}
 }

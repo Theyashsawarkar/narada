@@ -38,24 +38,29 @@ func (m *Model) loadWANames() {
 	if names, err := m.a.Store.WhatsAppNames(); err == nil {
 		m.waNames, m.waNamesAt = names, time.Now()
 	}
+	if wa, ok := m.a.Store.WhatsApp(); ok {
+		m.waMe = jidDigits(wa.ChatUser)
+	}
 }
 
-var reWATag = regexp.MustCompile(`(^|[^\w@])@(\d{7,15})\b`)
+// reWATag is a tag in a WhatsApp text (as the store's: starting the text
+// or after a space, bracket or quote, never inside a link or an address).
+var reWATag = regexp.MustCompile(`(^|[\s(\[{"'“‘«])@(\d{7,15})\b`)
 
-// waTagged shows a WhatsApp text's tags by name. The name's spaces become
-// no-break spaces, so it's marked as one mention and wraps as one.
-func (m Model) waTagged(text string) string {
-	if len(m.waNames) == 0 || !strings.Contains(text, "@") {
-		return text
-	}
-	return reWATag.ReplaceAllStringFunc(text, func(t string) string {
-		sub := reWATag.FindStringSubmatch(t)
-		name := strings.TrimPrefix(m.waNames[sub[2]+"@s.whatsapp.net"], "~")
-		if name == "" {
-			return t
-		}
-		return sub[1] + "@" + strings.ReplaceAll(name, " ", " ")
-	})
+// waTagged shows a WhatsApp text's tags by name ("@You" for you). The
+// name's spaces become no-break spaces, so it's marked as one mention and
+// wraps as one.
+func (m Model) waTagged(text string) string { return namedTags(text, m.waNames, m.waMe) }
+
+// tagName is what to call the person behind a tag's number on the screen:
+// "You", the name you saved or theirs, "" when none is known.
+func tagName(names map[string]string, me, digits string) string {
+	return store.TagName(names, me, "You", digits)
+}
+
+// namedTags writes a WhatsApp text's tags by name, as the screen shows them.
+func namedTags(text string, names map[string]string, me string) string {
+	return store.NameTags(text, names, me, "You")
 }
 
 // updateTag looks at what's before the cursor: "@" starting a word, then what
@@ -139,6 +144,9 @@ func (m *Model) tagKey(s string) bool {
 // pickTag puts the person's name in the text; the send turns it into the tag.
 func (m *Model) pickTag(p store.WhatsAppPerson) {
 	digits := jidDigits(p.JID)
+	if sp, ok := m.curSpace(); ok && sp.Name != m.taggedIn {
+		m.tagged, m.taggedIn = nil, sp.Name // names picked in another chat don't count here
+	}
 	token := digits // no name, or a second person of that name: the number, so it tags the right one
 	if p.Name != "" && (m.tagged[p.Name] == "" || m.tagged[p.Name] == digits) {
 		token = p.Name
@@ -154,19 +162,24 @@ func (m *Model) pickTag(p store.WhatsAppPerson) {
 	m.tagStart, m.tagMatches, m.tagSel = -1, nil, 0
 }
 
-// resolveTags turns the names you picked into the tags WhatsApp needs, longest
-// name first ("@Raj Kumar" before "@Raj"). Only what you picked changes: a
+// resolveTags turns the names you picked in this chat into the tags
+// WhatsApp needs, longest name first ("@Raj Kumar" before "@Raj"). Only what
+// you picked changes, and only as a whole name: "@Rajesh" isn't "@Raj", and a
 // word that merely looks like one stays as you wrote it.
 func (m *Model) resolveTags(text string) string {
+	defer func() { m.tagged, m.taggedIn = nil, "" }()
+	if sp, ok := m.curSpace(); !ok || sp.Name != m.taggedIn {
+		return text
+	}
 	names := make([]string, 0, len(m.tagged))
 	for n := range m.tagged {
 		names = append(names, n)
 	}
 	slices.SortFunc(names, func(a, b string) int { return len(b) - len(a) })
 	for _, n := range names {
-		text = strings.ReplaceAll(text, "@"+n, "@"+m.tagged[n])
+		re := regexp.MustCompile(`(^|[\s(\[{"'“‘«])@` + regexp.QuoteMeta(n) + `($|[^\p{L}\p{N}\p{M}_])`)
+		text = re.ReplaceAllString(text, "${1}@"+m.tagged[n]+"${2}")
 	}
-	m.tagged = nil
 	return text
 }
 
@@ -193,4 +206,13 @@ func (m Model) tagBox(w int) []string {
 		lines = append(lines, s.muted.Render(fmt.Sprintf("  %d of %d", m.tagSel+1, len(m.tagMatches))))
 	}
 	return bubble(lines, w, m.chatAccent(), false)
+}
+
+// chatText is a chat message's text as the screen shows it: WhatsApp's
+// tags by name.
+func (m Model) chatText(c store.ChatMessage) string {
+	if c.Account == store.WhatsAppAccount {
+		return m.waTagged(c.Text)
+	}
+	return c.Text
 }

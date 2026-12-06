@@ -249,7 +249,9 @@ func firstLine(s string) string {
 // chatInfo is what narada knows of the chat a send goes to.
 type chatInfo struct {
 	sp      store.Space
-	tagged  [][2]string // each tag: their name (when known), their number
+	tagged  [][2]string       // each tag: their name (when known), their number
+	names   map[string]string // WhatsApp names, for tags in the chat's last messages
+	me      string            // your WhatsApp number
 	last    []store.ChatMessage
 	thread  string // the thread's first message
 	replies int
@@ -258,9 +260,19 @@ type chatInfo struct {
 func (m approver) chatOf(it store.OutboxItem, out store.Outgoing) (ci chatInfo) {
 	st := m.a.Store
 	ci.sp, _ = st.Space(it.Account, out.Space)
-	for _, t := range reTag.FindAllStringSubmatch(out.Body, -1) {
-		name, _, _ := st.User(it.Account, t[1]+"@s.whatsapp.net")
-		ci.tagged = append(ci.tagged, [2]string{name, "+" + t[1]})
+	if it.Kind == "whatsapp" {
+		ci.names, _ = st.WhatsAppNames()
+		if wa, ok := st.WhatsApp(); ok {
+			ci.me = jidDigits(wa.ChatUser)
+		}
+	}
+	for _, t := range reWATag.FindAllStringSubmatch(out.Body, -1) {
+		name := tagName(ci.names, ci.me, t[2])
+		if name == "" { // a name only this item's account knows
+			n, _, _ := st.User(it.Account, t[2]+"@s.whatsapp.net")
+			name = strings.TrimPrefix(n, "~")
+		}
+		ci.tagged = append(ci.tagged, [2]string{name, "+" + t[2]})
 	}
 	ci.last, _ = st.ChatMessages(it.Account, out.Space, 2)
 	if first, n, err := st.ThreadStart(it.Account, out.Space, out.Thread); err == nil {
@@ -301,7 +313,6 @@ func (s styles) kindLook(kind string) (name, icon, color string) {
 }
 
 var (
-	reTag   = regexp.MustCompile(`(?:^|[^\w@])@(\d{7,15})\b`)
 	reTagAt = regexp.MustCompile(`@(\d{7,15})\b`)
 	// addresses anyone can get: everyone else on them isn't "outside".
 	publicMail = map[string]bool{"gmail.com": true, "googlemail.com": true, "outlook.com": true, "hotmail.com": true,
@@ -749,7 +760,7 @@ func (m approver) View() string {
 			if c.Mine {
 				who = "you"
 			}
-			text := firstLine(firstNonEmpty(c.Text, "(a file)"))
+			text := firstLine(firstNonEmpty(namedTags(c.Text, ci.names, ci.me), "(a file)"))
 			facts = append(facts, s.muted.Render(fmt.Sprintf("%-9s", ansi.Truncate(who, 8, "…"))+ansi.Truncate(text, max(4, factW-9), "…")))
 		}
 	}

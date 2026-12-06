@@ -315,7 +315,8 @@ func TestScheduledChat(t *testing.T) {
 	if _, ok := m.curSpace(); ok {
 		t.Fatal("a scheduled row is not a space")
 	}
-	m = press(m, "u")
+	nm, cmd := m.Update(keyMsgOf("u")) // the cancel runs in the background
+	m = runCmds(nm.(Model), cmd)
 	if it, _ := m.a.Store.OutboxItem(q[0].ID); it.Status != store.StatusCancelled || len(m.spaces) != 0 {
 		t.Fatalf("z should cancel it: %s, %d rows", it.Status, len(m.spaces))
 	}
@@ -530,13 +531,15 @@ func TestChatExtras(t *testing.T) {
 func TestJumpToOriginal(t *testing.T) {
 	m := model(t)
 	g := lastFake
-	// a chain: A (old, not loaded yet) ← B quotes A ← C quotes B
+	// a chain: A (old, not loaded yet) ← B quotes A ← C quotes B; B and C
+	// come after the demo's own messages, whatever the time of day (just
+	// after midnight those are at "now", and a sync takes only what's newer)
 	g.AddChat(fake.ChatMessage{Name: "spaces/dm-priya/messages/A", Space: "spaces/dm-priya", Sender: "users/2", Text: "message A", Created: time.Now().AddDate(0, -2, 0)})
 	for i := 0; i < 230; i++ { // more than the 200 shown
 		g.AddChat(fake.ChatMessage{Space: "spaces/dm-priya", Sender: "users/2", Text: fmt.Sprintf("filler %d", i), Created: time.Now().AddDate(0, -1, 0).Add(time.Duration(i) * time.Minute)})
 	}
-	g.AddChat(fake.ChatMessage{Name: "spaces/dm-priya/messages/B", Space: "spaces/dm-priya", Sender: "users/1", Text: "message B", Created: time.Now().Add(-time.Minute), Quoted: "spaces/dm-priya/messages/A"})
-	g.AddChat(fake.ChatMessage{Name: "spaces/dm-priya/messages/C", Space: "spaces/dm-priya", Sender: "users/2", Text: "message C", Created: time.Now(), Quoted: "spaces/dm-priya/messages/B"})
+	g.AddChat(fake.ChatMessage{Name: "spaces/dm-priya/messages/B", Space: "spaces/dm-priya", Sender: "users/1", Text: "message B", Created: time.Now().Add(time.Second), Quoted: "spaces/dm-priya/messages/A"})
+	g.AddChat(fake.ChatMessage{Name: "spaces/dm-priya/messages/C", Space: "spaces/dm-priya", Sender: "users/2", Text: "message C", Created: time.Now().Add(2 * time.Second), Quoted: "spaces/dm-priya/messages/B"})
 	m.a.SyncAll(context.Background())
 	m.reload()
 	m = press(m, " ", "t", "c", "enter", "k") // the DM, latest message (C) picked

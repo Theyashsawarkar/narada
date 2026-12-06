@@ -4,9 +4,13 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +22,7 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/app"
 	"github.com/Theyashsawarkar/narada/internal/cli"
 	"github.com/Theyashsawarkar/narada/internal/config"
+	"github.com/Theyashsawarkar/narada/internal/google"
 	"github.com/Theyashsawarkar/narada/internal/store"
 	"github.com/Theyashsawarkar/narada/internal/whatsapp"
 	"github.com/Theyashsawarkar/vyakarana/keymap"
@@ -54,6 +59,7 @@ const (
 	modeAIWrite    // the agent writes a message or reply (A)
 	modeNews       // what moved in this version (:news, once after an update)
 	modeConvSearch // typing what to look for in what's open (Space f h)
+	modeQueue      // mail waiting for Gmail (:queue)
 )
 
 const (
@@ -232,16 +238,34 @@ type Model struct {
 	showQuoted bool
 	labelNames map[string]string
 
-	mode          mode
-	input         []rune
-	back          int // the cursor's distance from the end of input
-	filter        string
-	ai            string
-	aiTitle       string
-	aiBusy        bool
-	aw            *aiWrite // writing with the agent (A), nil when not
-	awGen         int      // counts its runs, so a cancelled one is ignored
-	toast         string
+	mode      mode
+	input     []rune
+	back      int // the cursor's distance from the end of input
+	filter    string
+	ai        string
+	aiTitle   string
+	aiBusy    bool
+	aw        *aiWrite // writing with the agent (A), nil when not
+	awGen     int      // counts its runs, so a cancelled one is ignored
+	toast     string
+	toastWait bool // the toast is news of something waiting (yellow), not done (green)
+	// mail waiting for Gmail: threads a sync still downloads (and the
+	// most seen in this catch-up, for its bar), threads with a change on
+	// its way, changes refused, and until when Gmail rests (reload())
+	behind, behindPeak, queuedN, refusedN int
+	gmailRest                             time.Time
+	queueSel                              int // the change picked in :queue
+	// what the right pane shows and since when (marked seen after
+	// read_after), whether the terminal is looked at (focus events), and
+	// what was last asked to be marked (not asked twice)
+	seenKey       string
+	seenSince     time.Time
+	blurred       bool
+	seenAsked     string
+	queueAsk      int64  // the change :queue asks to cancel (y)
+	retryingN     int    // sends waiting to go again after a passing failure
+	signInAcc     string // an account Google signed narada out of, with work waiting
+	syncErr       string // the background sync's last error that needs you
 	toastAt       time.Time
 	viewer        *viewer // modeView: the picture shown full size
 	pending       bool    // the open chat has messages counting down to send
@@ -277,6 +301,8 @@ type Model struct {
 	tagSel        int
 	tagOff        int               // an "@" you pressed Esc on: not asked again
 	tagged        map[string]string // names picked for this message, to their numbers
+	taggedIn      string            // the chat they were picked in
+	waMe          string            // your WhatsApp number: tags of you show as "@You"
 	chatFiles     []store.File      // files for the message being typed
 	rec           *recording        // a voice note being recorded
 	forwarding    string            // the WhatsApp message f forwards (P: the poll to vote in)
@@ -299,7 +325,12 @@ type Model struct {
 	synced        time.Time
 	err           string
 	errAt         time.Time
-	atBottom      bool // the preview is scrolled to its end
+	atBottom      bool              // the preview is scrolled to its end
+	userMoved     bool              // a key or click since the last seen tick
+	seenNewest    string            // the newest message drawn when last looked
+	seenArmed     bool              // what's shown was gone to (or looked at) by you, not moved under you
+	stayShown     map[string]string // read in this Unread section (→ a thread's other labels then): stays on its list until you leave it
+	stayFor       string            // the section stayShown belongs to
 	themeStamp    string
 	lastSync      time.Time
 }
@@ -343,7 +374,21 @@ func Run(a *app.App, launch string) error {
 	// sends due when no daemon runs (and WhatsApp's while this holds it)
 	go a.RunDeliverer(ctx, addDelivered)
 	a.PublishCounts(func() any { return cli.GetCounts(a) })
-	program = tea.NewProgram(first, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	// what the syncs log goes to a file while the screen is up, never
+	// over it (state/screen.log)
+	logPath := filepath.Join(a.Paths.State, "screen.log")
+	if st, err := os.Stat(logPath); err == nil && st.Size() > 1<<20 {
+		_ = os.Rename(logPath, logPath+".old") // one old one kept, never more
+	}
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+		log.SetOutput(f)
+		defer func() { log.SetOutput(os.Stderr); f.Close() }()
+	} else {
+		log.SetOutput(io.Discard)
+		defer log.SetOutput(os.Stderr)
+	}
+	// focus events: nothing is marked seen while the terminal isn't looked at
+	program = tea.NewProgram(first, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithReportFocus())
 	final, err := program.Run()
 	imgs.forget()
 	if fm, ok := final.(Model); ok && len(fm.watched) > 0 && !a.WhatsAppOnline() {
@@ -437,6 +482,9 @@ func (m *Model) reload() {
 	if m.tab == tabChat && !m.wa && m.sec >= len(chatSections)-2 {
 		m.sec = 0 // Archived and Status are WhatsApp's
 	}
+	if here := fmt.Sprint(m.tab, m.wa, m.sec, m.search != nil); here != m.stayFor {
+		m.stayShown, m.stayFor = nil, here // left the section: what was read there goes
+	}
 	m.loadWANames()
 	keep := m.curKey
 	accs := m.accountFilter()
@@ -493,6 +541,7 @@ func (m *Model) reload() {
 		if err != nil {
 			m.err = err.Error()
 		}
+		ts = m.keepStayShown(ts)
 		if m.filter != "" {
 			ts = filterThreads(ts, m.filter)
 		}
@@ -535,6 +584,12 @@ func (m *Model) reload() {
 	} else {
 		m.outboxRows = nil
 		m.mentions = map[string]int{}
+		if m.wa {
+			m.loadWANames()
+			for sp, n := range m.a.Store.MentionCounts(store.WhatsAppAccount, m.waMe) {
+				m.mentions[store.WhatsAppAccount+"/"+sp] = n
+			}
+		}
 		for _, acc := range m.a.AccountNames() {
 			if m.wa {
 				break
@@ -555,8 +610,8 @@ func (m *Model) reload() {
 			}
 			switch chatSections[m.sec%len(chatSections)] {
 			case "Unread":
-				if s.Unread == 0 {
-					continue
+				if s.Unread == 0 && !m.hasStay("s:"+s.Account+"/"+s.Name) {
+					continue // read here stays until you leave the section
 				}
 			case "DMs":
 				if s.Type != "DIRECT_MESSAGE" {
@@ -580,6 +635,7 @@ func (m *Model) reload() {
 		m.spaces = out
 	}
 	m.waiting, _ = m.a.Store.Outbox(store.StatusApproval)
+	m.loadQueueState()
 	// how far the download of older mail has come
 	m.older = store.Backfill{Done: true}
 	if _, on := app.KeepQuery(m.a.Config.Keep); on {
@@ -1146,7 +1202,14 @@ func (m *Model) setErr(e string) {
 }
 
 func (m *Model) say(s string) {
-	m.toast = s
+	m.toast, m.toastWait = s, false
+	m.toastAt = time.Now()
+}
+
+// wait is say for news of something on its way (yellow): saved, going
+// again by itself.
+func (m *Model) wait(s string) {
+	m.toast, m.toastWait = s, true
 	m.toastAt = time.Now()
 }
 
@@ -1223,6 +1286,14 @@ func (m *Model) act(okMsg string, f func(ctx context.Context) error) tea.Cmd {
 // --------------------------------------------------------------- update
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch e := msg.(type) {
+	case tea.KeyMsg:
+		m.userMoved = true
+	case tea.MouseMsg:
+		if e.Action != tea.MouseActionMotion {
+			m.userMoved = true
+		}
+	}
 	switch msg.(type) {
 	case waLinkMsg, waLinkTick:
 		return m.linkUpdate(msg)
@@ -1263,9 +1334,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.leaderShown = true
 		}
 		return m, nil
+	case tea.FocusMsg:
+		m.blurred = false
+		m.seenSince = time.Now() // looked at again: what's shown counts from now
+		return m, nil
+	case tea.BlurMsg:
+		m.blurred = true
+		return m, nil
 	case tickMsg:
 		var cmds []tea.Cmd
 		cmds = append(cmds, tick())
+		if cmd := m.markShownSeen(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		// what this screen's deliverer sent meanwhile (it runs only when
 		// no daemon does, or for WhatsApp while the screen holds it)
 		if d := takeDelivered(); len(d) > 0 {
@@ -1275,9 +1356,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					it = x // a failure is what to show
 				}
 			}
-			if it.Status == store.StatusFailed {
-				cmds = append(cmds, func() tea.Msg { return doneMsg{err: fmt.Errorf("send #%d failed: %s", it.ID, it.Error)} })
-			} else {
+			switch it.Status {
+			case store.StatusFailed:
+				to := strings.Join(it.Out.To, ", ")
+				if chatKind(it.Kind) {
+					to = it.Out.SpaceName
+				}
+				cmds = append(cmds, func() tea.Msg {
+					return doneMsg{err: fmt.Errorf("not sent to %s: %s · in Sent, ⏎ edits, R sends again", to, it.Error)}
+				})
+			case store.StatusSent:
 				cmds = append(cmds, func() tea.Msg { return doneMsg{msg: "sent", sync: true} })
 			}
 		}
@@ -1291,7 +1379,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode != modeReview && m.mode != modeCompose {
 			// only when another process (the daemon, an agent) wrote
 			// something; Sent also counts down its outbox rows
-			if st := m.a.Store.Stamp(); st != m.dbStamp || len(m.outboxRows) > 0 && time.Now().Unix()%3 == 0 {
+			if st := m.a.Store.Stamp(); st != m.dbStamp || m.countingDown() && time.Now().Unix()%3 == 0 {
 				if st != m.dbStamp {
 					m.a.Wake() // another narada may have queued work for this screen's deliverer
 				}
@@ -1338,13 +1426,61 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncing = false
 		m.lastSync = time.Now()
 		for acc, err := range msg.errs {
-			m.setErr(acc + ": " + err.Error())
+			why := err.Error()
+			if x, e := m.a.Store.Account(acc); e == nil && firstNonEmpty(x.LastError, x.MailWait) != "" {
+				why = firstNonEmpty(x.LastError, x.MailWait) // in plain words
+			}
+			if google.IsTransient(err) {
+				// passing: it goes on by itself; news, not an error
+				m.wait(acc + ": " + why)
+				continue
+			}
+			m.setErr(acc + ": " + why)
 		}
 		m.accounts = m.a.AccountNames()
 		m.reload()
 		return m, nil
+	case retryCheckMsg:
+		// how R's try on a retrying send went, when it didn't go
+		if it, err := m.a.Store.OutboxItem(msg.id); err == nil && it.Status == store.StatusQueued && it.Error != "" {
+			why := it.Error
+			if i, j := strings.Index(why, "("), strings.LastIndex(why, ")"); i >= 0 && j > i {
+				why = why[i+1 : j] // the reason alone, without "try N didn't go … trying again at"
+			}
+			m.wait(fmt.Sprintf("still not sent (%s) · again %s", why, time.UnixMilli(it.SendAt).Format("15:04")))
+		}
+		return m, nil
+	case queueDoneMsg:
+		m.toast = ""
+		switch {
+		case msg.err != nil:
+			m.setErr(msg.err.Error())
+		case msg.wait != "":
+			m.wait(msg.wait)
+		default:
+			m.say(msg.done)
+		}
+		m.reload()
+		return m, nil
 	case doneMsg:
-		if msg.err != nil {
+		if app.IsQueued(msg.err) {
+			// safe in the queue, on its way: news, not an error
+			what, hasUndo := strings.CutSuffix(msg.msg, " · u undoes")
+			what, redo := strings.CutSuffix(what, " · Ctrl+r does it again")
+			if what == "" {
+				what = "saved"
+			}
+			what += " · " + waitingWhy(msg.err)
+			switch {
+			case redo:
+				what += " · Ctrl+r redoes"
+			case hasUndo:
+				what += " · u undoes"
+			}
+			m.wait(what)
+		} else if r := (*app.RefusedError)(nil); errors.As(msg.err, &r) {
+			m.setErr(msg.err.Error() + " · :queue")
+		} else if msg.err != nil {
 			m.setErr(msg.err.Error())
 		} else if msg.msg != "" {
 			m.say(msg.msg)
@@ -1552,6 +1688,9 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.mode == modeNews {
 		return m.newsKey(s)
 	}
+	if m.mode == modeQueue {
+		return m.queueKey(s)
+	}
 	if m.mode == modeChatMsg && s == "ctrl+g" && m.editingMsg == "" {
 		return m.polishInput()
 	}
@@ -1694,7 +1833,7 @@ func (m Model) inputKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.replyTo, m.editingMsg, m.chatFiles = nil, "", nil
-		m.tagged, m.tagOff = nil, -1
+		m.tagged, m.taggedIn, m.tagOff = nil, "", -1
 		if m.mode == modeFilter {
 			m.filter = ""
 			m.reload()
@@ -2135,10 +2274,15 @@ func (m Model) actKey(s string) (tea.Model, tea.Cmd) {
 		m.chatSel = len(m.chatMsgs) - 1 // in a chat: pick its latest message
 		m.fixView()
 		if t, ok := m.curThread(); ok && t.Unread() {
-			return m, m.act("", func(ctx context.Context) error { return m.a.MarkRead(ctx, t.Account, t.ID, true) })
+			shown := m.msgs
+			return m, m.act("", func(ctx context.Context) error { return m.a.MarkShownRead(ctx, t.Account, t.ID, shown) })
 		}
 		if sp, ok := m.curSpace(); ok && sp.Unread > 0 {
-			return m, m.act("", func(ctx context.Context) error { return m.a.MarkSpaceRead(ctx, sp.Account, sp.Name) })
+			upto := int64(0)
+			if n := len(m.chatMsgs); n > 0 {
+				upto = m.chatMsgs[n-1].Created // what is drawn
+			}
+			return m, m.act("", func(ctx context.Context) error { return m.a.MarkSpaceReadUpTo(ctx, sp.Account, sp.Name, upto) })
 		}
 	case "/", "s":
 		m.openFinder()
@@ -2179,6 +2323,17 @@ func (m Model) actKey(s string) (tea.Model, tea.Cmd) {
 	case "R":
 		if m.wa && m.pickingMsg() {
 			return m, m.replyPrivately()
+		}
+		if it, ok := m.curOutbox(); ok && it.Status == store.StatusQueued && it.Error != "" {
+			// one waiting to go again: now
+			if err := m.a.Retry(it.ID); err != nil {
+				m.setErr(err.Error())
+			} else {
+				m.wait("trying now…") // the result comes as for any send
+				m.reload()
+			}
+			id := it.ID
+			return m, tea.Tick(8*time.Second, func(time.Time) tea.Msg { return retryCheckMsg{id} })
 		}
 		if it, ok := m.curOutbox(); ok && it.Status == store.StatusFailed {
 			if err := m.a.Retry(it.ID); err != nil {
@@ -2381,13 +2536,16 @@ func (m Model) actKey(s string) (tea.Model, tea.Cmd) {
 		}
 	case "z":
 		if it, ok := m.curOutbox(); ok && (it.Status == store.StatusQueued || it.Status == store.StatusApproval) {
-			if err := m.a.Cancel(it.ID); err != nil {
-				m.setErr(err.Error())
-			} else {
-				m.say("cancelled, not sent")
-				m.reload()
+			// in the background (a send tried before is looked up in Gmail
+			// first), and saying what really happened
+			a, id := m.a, it.ID
+			m.wait("cancelling…")
+			return m, func() tea.Msg {
+				if err := a.Cancel(id); err != nil {
+					return queueDoneMsg{err: err}
+				}
+				return queueDoneMsg{done: "cancelled, " + a.AfterCancel(id)}
 			}
-			return m, nil
 		}
 		return m, m.undoCmd()
 	case "c":
@@ -2475,24 +2633,23 @@ func (m *Model) modify(key string) tea.Cmd {
 	for _, t := range ts {
 		ids = append(ids, t.ID)
 	}
+	before := map[string][]string{} // as they were, for a refusal to put back
+	for _, t := range ts {
+		app.SnapshotLabels(m.a.Store, before, t.Account, t.ID) // the thread and each message, for a put-back
+	}
 	account := ts[0].Account
 	var what, done string
-	var f func(ctx context.Context, acc, id string) error
 	switch key {
 	case "e":
 		what, done = "archive", "archived"
-		f = m.a.Archive
 	case "d":
 		what, done = "trash", "moved to trash"
-		f = m.a.Trash
 	case "*":
 		on := !ts[0].Starred()
 		what, done = map[bool]string{true: "star", false: "unstar"}[on], map[bool]string{true: "starred", false: "unstarred"}[on]
-		f = func(ctx context.Context, acc, id string) error { return m.a.Star(ctx, acc, id, on) }
 	case "m", "M":
 		read := key == "m"
 		what, done = map[bool]string{true: "read", false: "unread"}[read], map[bool]string{true: "marked read", false: "marked unread"}[read]
-		f = func(ctx context.Context, acc, id string) error { return m.a.MarkRead(ctx, acc, id, read) }
 		for _, t := range ts {
 			if read {
 				_ = m.a.Store.SetThreadLabels(t.Account, t.ID, nil, []string{"UNREAD"})
@@ -2501,11 +2658,8 @@ func (m *Model) modify(key string) tea.Cmd {
 			}
 		}
 	}
-	// change the local copy now so the list reacts at once; Google after
-	byAcc := map[string][]string{}
-	for _, t := range ts {
-		byAcc[t.Account] = append(byAcc[t.Account], t.ID)
-	}
+	// change the local copy now so the list reacts at once; Gmail after,
+	// through the queue (batched)
 	switch key {
 	case "e":
 		for _, t := range ts {
@@ -2526,15 +2680,10 @@ func (m *Model) modify(key string) tea.Cmd {
 		msg += " · u undoes"
 	}
 	m.reload()
+	m.say(msg) // at once; Gmail's part goes on behind it
+	a := m.a
 	return m.act(msg, func(ctx context.Context) error {
-		for acc, list := range byAcc {
-			for _, id := range list {
-				if err := f(ctx, acc, id); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return mailVerbAll(app.WithLabelsBefore(ctx, before), a, account, what, ids)
 	})
 }
 
@@ -2563,40 +2712,21 @@ func (m *Model) undoCmd() tea.Cmd {
 		u = &undo{what: "send", outboxID: items[0].ID}
 	}
 	if u.what == "send" {
-		if err := m.a.Cancel(u.outboxID); err != nil {
-			m.err = err.Error()
-			return nil
+		// in the background: a send tried before is looked up in Gmail
+		// first, and the screen never waits on that
+		a, id := m.a, u.outboxID
+		m.wait("cancelling…")
+		return func() tea.Msg {
+			if err := a.Cancel(id); err != nil {
+				return queueDoneMsg{err: err}
+			}
+			return queueDoneMsg{done: "send cancelled, " + a.AfterCancel(id)}
 		}
-		m.say("send cancelled, nothing went out")
-		return nil
 	}
 	m.redos = append(m.redos, *u)
+	a, back := m.a, inverse[u.what]
 	return m.act("undone · Ctrl+r does it again", func(ctx context.Context) error {
-		for _, id := range u.ids {
-			t, err := m.a.Store.Thread(u.account, id)
-			acc := u.account
-			if err == nil {
-				acc = t.Account
-			}
-			switch u.what {
-			case "archive":
-				err = m.a.Unarchive(ctx, acc, id)
-			case "trash":
-				err = m.a.Untrash(ctx, acc, id)
-			case "star":
-				err = m.a.Star(ctx, acc, id, false)
-			case "unstar":
-				err = m.a.Star(ctx, acc, id, true)
-			case "read":
-				err = m.a.MarkRead(ctx, acc, id, false)
-			case "unread":
-				err = m.a.MarkRead(ctx, acc, id, true)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return mailVerbAll(ctx, a, u.account, back, u.ids)
 	})
 }
 
@@ -2706,4 +2836,29 @@ func takeDelivered() []store.OutboxItem {
 	d := delivered
 	delivered = nil
 	return d
+}
+
+// countingDown: a row in Sent shows a live countdown (a send in its undo
+// window): only then does Sent redraw on its own; sent and failed rows
+// never change by themselves, and a retrying one shows a clock time.
+func (m Model) countingDown() bool {
+	for _, it := range m.outboxRows {
+		if it.Status == store.StatusQueued && it.Error == "" && it.Out.ScheduledFor == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// waitingWhy says why a change waits, as the toast puts it: behind your
+// own earlier change (Gmail isn't the one waiting then), or Gmail's reason.
+func waitingWhy(err error) string {
+	var q *app.QueuedError
+	if errors.As(err, &q) && q.Why != "" {
+		if strings.Contains(q.Why, "your earlier change") {
+			return "it goes after your earlier change"
+		}
+		return q.Why + ", it goes by itself"
+	}
+	return "Gmail is busy, it goes by itself"
 }

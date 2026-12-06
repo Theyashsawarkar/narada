@@ -1,8 +1,11 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -37,6 +40,9 @@ type Outgoing struct {
 	InReplyTo  string   `json:"in_reply_to,omitempty"`
 	References string   `json:"references,omitempty"`
 	DraftID    string   `json:"draft_id,omitempty"`
+	// MessageID is the Message-ID narada gave the mail (made at the first
+	// try, kept for the retries: how a retry finds it already went)
+	MessageID string `json:"message_id,omitempty"`
 	// chat
 	Space     string `json:"space,omitempty"`
 	SpaceName string `json:"space_name,omitempty"`
@@ -199,6 +205,84 @@ func (s *Store) Outbox(statuses ...string) ([]OutboxItem, error) {
 	return scanOutbox(rows)
 }
 
+// ClaimDue claims a queued item for sending if it is still queued and
+// due now (not one another process put back to wait meanwhile), marking
+// the claim's time and its token; the caller then works from the row as
+// it is now (OutboxItem), never from an older listing of it.
+func (s *Store) ClaimDue(id int64) (token string, ok bool, err error) {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	token = hex.EncodeToString(b)
+	t := now()
+	res, err := s.exec(`UPDATE outbox SET status=?, send_at=?, claim=? WHERE id=? AND status IN (?,?) AND send_at<=?`,
+		StatusSending, t, token, id, StatusQueued, statusQueuedAction, t)
+	if err != nil {
+		return "", false, err
+	}
+	n, _ := res.RowsAffected()
+	return token, n == 1, nil
+}
+
+// TouchClaim is a send's heartbeat: it renews the claim, and takes it
+// back when another process put it back in the queue taking this one for
+// dead (a laptop waking mid-upload). False: the claim is no longer this
+// one's (another took it, or it was cancelled).
+func (s *Store) TouchClaim(id int64, token string) bool {
+	res, err := s.db.Exec(`UPDATE outbox SET status=?, send_at=? WHERE id=? AND claim=? AND status IN (?,?,?)`,
+		StatusSending, now(), id, token, StatusSending, StatusQueued, statusQueuedAction)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
+}
+
+// StillMine: the send is still being sent under this claim.
+func (s *Store) StillMine(id int64, token string) bool {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE id=? AND claim=? AND status=?`, id, token, StatusSending).Scan(&n)
+	return n == 1
+}
+
+// RetryClaim puts a send back in the queue for another try, if this
+// claim still has it.
+func (s *Store) RetryClaim(id int64, token string, attempts int, sendAt int64, why string) bool {
+	// the claim ends with it (only a claim RecoverSending put back may be
+	// taken back by its sender)
+	res, err := s.exec(`UPDATE outbox SET status=CASE WHEN json_extract(payload,'$.action') IS NOT NULL THEN ? ELSE ? END,
+	  send_at=?, attempts=?, error=?, claim='' WHERE id=? AND status=? AND claim=?`,
+		statusQueuedAction, StatusQueued, sendAt, attempts, why, id, StatusSending, token)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		s.queued(nil)
+	}
+	return n == 1
+}
+
+// FinishClaim ends a send: "sent" whoever says it and whatever the row
+// says now (it is the truth: a sender taken for dead, a cancel that came
+// too late); any other end only from the claim still on. True when the
+// row changed.
+func (s *Store) FinishClaim(id int64, token, status, errMsg, result string) bool {
+	var res sql.Result
+	var err error
+	if status == StatusSent {
+		res, err = s.exec(`UPDATE outbox SET status=?, error=?, result=?, claim='' WHERE id=? AND status IN (?,?,?,?)`,
+			status, errMsg, result, id, StatusSending, StatusQueued, statusQueuedAction, StatusCancelled)
+	} else {
+		res, err = s.exec(`UPDATE outbox SET status=?, error=?, result=?, claim='' WHERE id=? AND status=? AND claim=?`,
+			status, errMsg, result, id, StatusSending, token)
+	}
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
+}
+
 // Transition moves an item from one status to another; false when it was
 // no longer in `from` (someone else got there first).
 func (s *Store) Transition(id int64, from, to string, sendAt int64) (bool, error) {
@@ -226,7 +310,15 @@ func (s *Store) UpdateOutgoing(id int64, out Outgoing) error {
 }
 
 func (s *Store) FinishOutbox(id int64, status, errMsg, result string) error {
-	_, err := s.exec(`UPDATE outbox SET status=?, error=?, result=? WHERE id=?`, status, errMsg, result, id)
+	// "sent" is the truth whoever says it (also a sender that was taken
+	// for dead and whose send went after all, or a Cancel that found it in
+	// Gmail); any other end only from the claim that is still on
+	from := []any{StatusSending}
+	if status == StatusSent {
+		from = []any{StatusSending, StatusQueued, statusQueuedAction}
+	}
+	q := `UPDATE outbox SET status=?, error=?, result=? WHERE id=? AND status IN (?` + strings.Repeat(",?", len(from)-1) + `)`
+	_, err := s.exec(q, append([]any{status, errMsg, result, id}, from...)...)
 	return err
 }
 
@@ -240,20 +332,32 @@ func (s *Store) DueOutbox() ([]OutboxItem, error) {
 }
 
 // RecoverSending puts items stuck in "sending" (a process died mid-send)
-// older than a minute back to failed, so they are visible, not lost. Every
+// older than five minutes back to failed, so they are visible, not lost. Every
 // process calls it, so a WhatsApp file (up to 2 GB, uploading for a while)
 // gets two hours before it counts as stuck.
 func (s *Store) RecoverSending() error {
+	// a mail with narada's Message-ID or a chat message (its request id)
+	// goes again: the retry checks first, so it never goes twice
+	stale := time.Now().Add(-StaleAfter).UnixMilli() // no heartbeat for longer than any one send takes
+	// it goes again in two minutes, not at once: a sender that only looked
+	// dead (a laptop waking) finishes first and says "sent", and then
+	// nothing goes twice; the retry also checks Gmail first
+	if _, err := s.exec(`UPDATE outbox SET status=?, attempts=attempts+1, maybe_sent=1, send_at=?, error='interrupted while sending; trying again (checked first, so it never goes twice)'
+	  WHERE status=? AND send_at < ? AND (kind='chat' OR kind='mail' AND COALESCE(json_extract(payload,'$.message_id'),'')<>'')`,
+		StatusQueued, time.Now().Add(2*time.Minute).UnixMilli(), StatusSending, stale); err != nil {
+		return err
+	}
 	_, err := s.exec(`UPDATE outbox SET status=?, error='interrupted while sending; check Sent before retrying' WHERE status=? AND send_at < ?
 	  AND (kind<>'whatsapp' OR json_array_length(payload,'$.files') IS NULL OR json_array_length(payload,'$.files')=0 OR send_at < ?)`,
-		StatusFailed, StatusSending, time.Now().Add(-time.Minute).UnixMilli(), time.Now().Add(-2*time.Hour).UnixMilli())
+		StatusFailed, StatusSending, stale, time.Now().Add(-2*time.Hour).UnixMilli())
 	return err
 }
 
 // Reschedule moves a waiting send to another time (and its payload too).
 func (s *Store) Reschedule(id int64, out Outgoing, at int64) (bool, error) {
 	payload, _ := json.Marshal(out)
-	res, err := s.exec(`UPDATE outbox SET send_at=?, payload=? WHERE id=? AND status IN (?,?)`, at, string(payload), id, StatusQueued, statusQueuedAction)
+	// a new time: an old retry's "trying again at …" no longer holds
+	res, err := s.exec(`UPDATE outbox SET send_at=?, payload=?, error='' WHERE id=? AND status IN (?,?)`, at, string(payload), id, StatusQueued, statusQueuedAction)
 	if err != nil {
 		return false, err
 	}

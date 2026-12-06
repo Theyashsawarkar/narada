@@ -244,6 +244,10 @@
 # keybind: Tmux/narada approve:normal | J / K | Scroll the details of the agent's message
 # keybind: Tmux/narada approve:normal | n | Cancel the agent's message (decline; nothing is sent)
 # keybind: Tmux/narada approve:normal | q | Leave the agent's message waiting and go back
+# keybind: Tmux/narada queue:normal | j / k | Pick the next or previous change waiting for Gmail
+# keybind: Tmux/narada queue:normal | R | Send the picked mail change to Gmail now (a refused one: try again)
+# keybind: Tmux/narada queue:normal | x | Cancel the picked mail change (y confirms; put back as it was)
+# keybind: Tmux/narada queue:normal | q | Close the list of mail waiting for Gmail
 # keybind: Tmux/narada setup:insert | Tab | Switch to the next path completion (Enter on a folder opens it)
 # keybind: Tmux/narada setup:insert | Enter | Save the OAuth client file at this path, or start the Google sign-in
 # keybind: Tmux/narada setup:insert | Ctrl+t | Enter the OAuth client ID and secret by hand instead

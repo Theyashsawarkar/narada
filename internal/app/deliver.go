@@ -41,6 +41,10 @@ type deliverState struct {
 	counts  countsState
 	wakeups atomic.Int64 // DeliverDue runs, for tests
 	running atomic.Bool
+	// mailMu: one flush of the mail-change queue at a time in this App;
+	// flushing says one runs (the deliverer doesn't wait on its changes)
+	mailMu   sync.Mutex
+	flushing atomic.Bool
 }
 
 func (a *App) dl() *deliverState {
@@ -64,27 +68,30 @@ func (a *App) Wake() {
 // daemon does too when this isn't it.
 func (a *App) Kick() {
 	a.Wake()
-	if !a.dl().daemon.Load() {
-		go a.pokeDaemon()
+	if a.dl().daemon.Load() {
+		return
 	}
+	d := a.dl()
+	d.pokeMu.Lock()
+	if d.poking {
+		d.again = true // the poke on its way makes one more after it
+		d.pokeMu.Unlock()
+		return
+	}
+	d.poking = true
+	d.pokes.Add(1) // before the goroutine starts: settle always waits for it
+	d.pokeMu.Unlock()
+	go a.pokeDaemon()
 }
 
-// pokeDaemon tells the daemon through its socket (a connection starts it
+// pokeDaemon (started by Kick, which counted it in pokes and marked
+// poking) tells the daemon through its socket (a connection starts it
 // when systemd holds the socket and it isn't running). A failure means
 // no daemon: this process's deliverer, if it runs one, does the work.
 // Pokes asked for while one is on its way make one more after it.
 func (a *App) pokeDaemon() {
 	d := a.dl()
-	d.pokeMu.Lock()
-	if d.poking {
-		d.again = true
-		d.pokeMu.Unlock()
-		return
-	}
-	d.poking = true
-	d.pokes.Add(1)
-	d.pokeMu.Unlock()
-	defer d.pokes.Done()
+	defer d.pokes.Done() // Kick counted it
 	for {
 		if c, err := net.DialTimeout("unix", sock.Path(), time.Second); err == nil {
 			_ = c.SetDeadline(time.Now().Add(time.Second))
@@ -101,6 +108,9 @@ func (a *App) pokeDaemon() {
 		d.pokeMu.Unlock()
 	}
 }
+
+// Settle is settle for the commands.
+func (a *App) Settle() { a.settle() }
 
 // settle waits (up to 2 s) for pokes still on their way, so a command
 // that approved or queued something doesn't exit before the daemon heard.
@@ -147,6 +157,13 @@ func (a *App) RunDeliverer(ctx context.Context, done func([]store.OutboxItem)) {
 				wait = waRetry
 			}
 			if next := a.Store.NextSendAt(a.WhatsAppOnline()); next > 0 {
+				wait = min(wait, max(time.Until(time.UnixMilli(next)), 200*time.Millisecond))
+			}
+			if next := a.Store.NextMailAction(); next > 0 && !d.flushing.Load() {
+				wait = min(wait, max(time.Until(time.UnixMilli(next)), 200*time.Millisecond))
+			}
+			if next := a.Store.NextStale(); next > 0 {
+				// a claim a killed narada left: taken over when it goes stale
 				wait = min(wait, max(time.Until(time.UnixMilli(next)), 200*time.Millisecond))
 			}
 		}

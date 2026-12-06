@@ -331,18 +331,11 @@ func (m *Model) labelCmd() tea.Cmd {
 		on := !strings.HasPrefix(pick, "✓")
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		for _, t := range ts {
-			var err error
-			if on {
-				err = a.Modify(ctx, t.Account, t.ID, []string{id}, nil)
-			} else {
-				err = a.Modify(ctx, t.Account, t.ID, nil, []string{id})
-			}
-			if err != nil {
-				return doneMsg{err: err}
-			}
+		what := map[bool]string{true: "label added", false: "label removed"}[on]
+		if err := labelAll(ctx, a, ts, id, on); err != nil {
+			return doneMsg{msg: what, err: err}
 		}
-		return doneMsg{msg: map[bool]string{true: "label added", false: "label removed"}[on]}
+		return doneMsg{msg: what}
 	})
 }
 
