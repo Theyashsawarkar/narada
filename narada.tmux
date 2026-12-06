@@ -16,7 +16,9 @@
 #
 # Status line: put #{narada_status} in status-right (or status-left); it
 # becomes "󰇮 3  󰭹 2  󰖣 1" (unread mail threads, chat spaces, WhatsApp
-# chats), empty when there is nothing new.
+# chats), empty when there is nothing new. "󰇮 ↓N": a sync is catching up,
+# N threads to go (by itself); a red "󰇮 ✗N": Gmail refused N changes
+# (narada mail queue); a red "󰇮 !": an error that needs you (narada doctor).
 
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 run="$dir/scripts/narada-run"

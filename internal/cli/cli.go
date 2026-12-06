@@ -20,6 +20,7 @@ import (
 
 	"github.com/Theyashsawarkar/narada/internal/app"
 	"github.com/Theyashsawarkar/narada/internal/config"
+	"github.com/Theyashsawarkar/narada/internal/google"
 	"github.com/Theyashsawarkar/narada/internal/mime"
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
@@ -33,6 +34,7 @@ Usage:
   narada mail search <query>      Gmail search (--local: the local copy only)
   narada mail send [flags]        send mail (--to --cc --subject --reply THREAD; body on stdin or $EDITOR)
   narada mail archive|unarchive|trash|untrash|mark-read|unread|star|unstar <thread>...
+  narada mail queue               what waits for Gmail (--json; retry|cancel <id>; refetch)
   narada chat list                spaces and DMs with unread counts (--json)
   narada chat read <space>        a space's recent messages (--json, --mark-read)
   narada chat send <space> <text> post in a space or DM (--thread T)
@@ -244,8 +246,12 @@ func When(ms int64) string {
 // ------------------------------------------------------------------- mail
 
 func mail(a *app.App, args []string) error {
-	if len(args) == 0 {
-		return usageError("mail what? list, read, search, send, save, archive, trash, read, unread, star (narada --help)")
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		if len(args) > 0 {
+			fmt.Print(mailHelp)
+			return nil
+		}
+		return usageError("mail what? list, read, search, send, save, archive, trash, read, unread, star, queue (narada mail --help)")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -261,6 +267,8 @@ func mail(a *app.App, args []string) error {
 		return mailSave(a, rest)
 	case "archive", "unarchive", "trash", "untrash", "mark-read", "unread", "star", "unstar":
 		return mailModify(a, sub, rest)
+	case "queue", "q":
+		return mailQueue(a, rest)
 	}
 	return usageError("unknown mail command %q", sub)
 }
@@ -383,6 +391,10 @@ func mailRead(a *app.App, args []string) error {
 	}
 	t, err := a.Store.FindThread(pos[0])
 	if err != nil {
+		if acc := a.Store.PendingAccount(pos[0]); acc != "" {
+			left := a.Store.PendingCount(acc)
+			return fmt.Errorf("thread %s is still downloading (%s to go); it comes by itself", pos[0], plural(left, "thread", "threads"))
+		}
 		return err
 	}
 	msgs, err := a.Store.Messages(t.Account, t.ID)
@@ -392,7 +404,7 @@ func mailRead(a *app.App, args []string) error {
 	if *mark && t.Unread() {
 		ctx, cancel := ctxSignal()
 		defer cancel()
-		if err := a.MarkRead(ctx, t.Account, t.ID, true); err != nil {
+		if err := a.MarkShownRead(ctx, t.Account, t.ID, msgs); err != nil && !app.IsQueued(err) {
 			return err
 		}
 	}
@@ -463,6 +475,10 @@ func mailSearch(a *app.App, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(ts) == 0 && !*asJSON {
+		fmt.Printf("no mail matches %q\n", q)
+		return nil
+	}
 	return printThreads(ts, *asJSON)
 }
 
@@ -483,40 +499,81 @@ func search(a *app.App, account, q string, local bool, limit int) ([]store.Threa
 	return a.Store.Threads(store.ThreadQuery{Accounts: []string{acc.Name}, Text: q, Limit: limit})
 }
 
+const mailHelp = `narada mail <command>
+
+  list [--today --unread --section NAME --json]   threads
+  read <thread> [--json --mark-read]              a whole thread
+  search <query> [--local]                        Gmail search
+  send --to A --subject S [--reply THREAD]        send (body on stdin or $EDITOR)
+  save <thread> [n]                               download attachments
+  archive|unarchive|trash|untrash|mark-read|unread|star|unstar <thread>...
+  queue [--json] | retry <id> | cancel <id>       what waits for Gmail
+
+Every command has --help.
+`
+
+const modifyHelp = `narada mail archive|unarchive|trash|untrash|mark-read|unread|star|unstar <thread>...
+
+Changes threads here at once, and in Gmail through a queue: many threads go
+in batches; what Gmail can't take now goes by itself (narada mail queue).
+Exits 0 when everything is done or on its way, 1 when Gmail refused some.
+`
+
 func mailModify(a *app.App, action string, args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Print(modifyHelp)
+		return nil
+	}
 	if len(args) == 0 {
-		return usageError("mail %s needs thread ids", action)
+		return usageError("mail %s needs thread ids (narada mail list shows them)", action)
 	}
 	ctx, cancel := ctxSignal()
 	defer cancel()
+	verb := map[string]string{"mark-read": "read"}[action]
+	if verb == "" {
+		verb = action
+	}
+	err := a.MailVerbIDs(ctx, verb, args)
+	var refused *app.RefusedError
+	switch {
+	case err == nil, app.IsQueued(err), errors.As(err, &refused):
+	default:
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	what := map[string]string{"archive": "archived", "unarchive": "back in the inbox", "trash": "moved to trash",
+		"untrash": "restored", "mark-read": "marked read", "unread": "marked unread", "star": "starred", "unstar": "unstarred"}[action]
+	bad := map[string]bool{}
+	if refused != nil {
+		for _, id := range refused.Threads {
+			bad[id] = true
+		}
+	}
 	for _, id := range args {
-		t, err := a.Store.FindThread(id)
-		if err != nil {
-			return err
+		if !bad[id] {
+			fmt.Printf("%s: %s\n", what, id)
 		}
-		switch action {
-		case "archive":
-			err = a.Archive(ctx, t.Account, id)
-		case "unarchive":
-			err = a.Unarchive(ctx, t.Account, id)
-		case "trash":
-			err = a.Trash(ctx, t.Account, id)
-		case "untrash":
-			err = a.Untrash(ctx, t.Account, id)
-		case "mark-read":
-			err = a.MarkRead(ctx, t.Account, id, true)
-		case "unread":
-			err = a.MarkRead(ctx, t.Account, id, false)
-		case "star":
-			err = a.Star(ctx, t.Account, id, true)
-		case "unstar":
-			err = a.Star(ctx, t.Account, id, false)
+	}
+	if refused != nil {
+		a.Settle()
+		names := strings.Join(refused.Threads, ", ")
+		if names == "" {
+			names = plural(refused.N, "thread", "threads")
 		}
-		if err != nil {
-			return fmt.Errorf("%s %s: %w", action, id, err)
+		return fmt.Errorf("%s: Gmail refused %s (%s); put back as it was · narada mail queue", action, names, strings.TrimPrefix(refused.Why, "Gmail refused it: "))
+	}
+	if err != nil {
+		a.Settle() // the daemon heard about the queued change before we exit
+		where := "narada mail queue shows it."
+		var q *app.QueuedError
+		if errors.As(err, &q) {
+			if _, ok := app.SignInNeeded(q.Why); ok {
+				where = ""
+			}
 		}
-		fmt.Printf("%s: %s\n", map[string]string{"archive": "archived", "unarchive": "back in the inbox", "trash": "moved to trash",
-			"untrash": "restored", "mark-read": "marked read", "unread": "marked unread", "star": "starred", "unstar": "unstarred"}[action], id)
+		if where != "" && !a.DaemonRunning() {
+			where = "It goes when narada runs (narada service install keeps it running)."
+		}
+		fmt.Fprintln(os.Stderr, strings.TrimSpace(fmt.Sprintf("narada: %v. %s", err, where)))
 	}
 	return nil
 }
@@ -650,7 +707,7 @@ func waitSend(a *app.App, it store.OutboxItem) error {
 			if err := a.Cancel(it.ID); err != nil {
 				return err
 			}
-			fmt.Fprintln(os.Stderr, "narada: cancelled, nothing was sent")
+			fmt.Fprintln(os.Stderr, "narada: cancelled, "+a.AfterCancel(it.ID))
 			return nil
 		case <-time.After(min(left, time.Second)):
 		}
@@ -660,6 +717,36 @@ func waitSend(a *app.App, it store.OutboxItem) error {
 	defer cancel()
 	// the daemon sends it (queueing woke it); with none, this does
 	got, err := a.WaitFor(ctx, it.ID, true, store.StatusQueued, store.StatusSending)
+	if (got.Status == store.StatusQueued || got.Status == store.StatusSending) && err != nil && got.Error == "" {
+		// still going: not a failure, and sending it again would be a
+		// real second mail
+		fmt.Fprintf(os.Stderr, "narada: not confirmed yet: it is still on its way (outbox #%d; narada outbox shows it). Don't send it again.\n", it.ID)
+		if !a.DaemonRunning() {
+			fmt.Fprintln(os.Stderr, "narada: keep narada running so it can: narada service install")
+		}
+		return nil
+	}
+	if cmd, ok := app.SignInNeeded(got.Error); ok && got.Status == store.StatusQueued {
+		fmt.Fprintf(os.Stderr, "narada: not sent yet: Google signed narada out of %s. Run %s and it goes then (outbox #%d; narada outbox cancel %d stops it). Don't send it again.\n",
+			it.Account, cmd, it.ID, it.ID)
+		return nil
+	}
+	if got.Status == store.StatusQueued && (err == nil || got.Error != "") {
+		// a passing failure: it goes again by itself
+		why := got.Error
+		if why == "" {
+			why = "Google hasn't answered yet"
+		}
+		state := "not sent yet"
+		if a.Store.MaybeSent(it.ID) {
+			state = "not confirmed yet (an earlier try may already have reached Gmail)"
+		}
+		fmt.Fprintf(os.Stderr, "narada: %s: %s. It goes by itself (outbox #%d; narada outbox cancel %d stops it). Don't send it again.\n", state, why, it.ID, it.ID)
+		if !a.DaemonRunning() {
+			fmt.Fprintln(os.Stderr, "narada: keep narada running so it can: narada service install")
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -669,7 +756,10 @@ func waitSend(a *app.App, it store.OutboxItem) error {
 		done = "done"
 	}
 	if got.Status != store.StatusSent {
-		return fmt.Errorf("not sent: %s %s", got.Status, got.Error)
+		if got.Status == store.StatusFailed {
+			return fmt.Errorf("not sent: %s. It stays in the outbox as #%d (narada outbox)", got.Error, got.ID)
+		}
+		return fmt.Errorf("not sent: %s", got.Status)
 	}
 	fmt.Fprintln(os.Stderr, "narada: "+done)
 	return nil
@@ -983,7 +1073,24 @@ type Counts struct {
 	// WhatsApp: chats with unread messages; -1 when WhatsApp isn't linked
 	WhatsApp int               `json:"whatsapp"`
 	Waiting  int               `json:"waiting_approval"`
-	Errors   map[string]string `json:"errors,omitempty"`
+	Errors   map[string]string `json:"errors"`
+	// CatchingUp: threads a mail sync still has to download, per account
+	CatchingUp map[string]int `json:"catching_up"`
+	// SetAside: threads set aside after failing to download, per account
+	SetAside map[string]int `json:"set_aside"`
+	// Queued: threads with a change waiting to reach Gmail; Refused:
+	// changes Gmail refused for good; Retrying: sends that failed for a
+	// passing reason and go again by themselves (narada mail queue,
+	// narada outbox)
+	// Waiting: why an account's mail waits (a passing reason; it goes on
+	// by itself), per account
+	MailWaits map[string]string `json:"mail_waiting"`
+	Queued    int               `json:"queued_threads"`
+	Refused   int               `json:"refused_changes"`
+	Retrying  int               `json:"retrying_sends"`
+	// WaitingSignIn: sends and changes waiting for an account to sign in
+	// again (narada auth add)
+	WaitingSignIn int `json:"waiting_sign_in"`
 }
 
 func GetCounts(a *app.App) Counts {
@@ -1016,13 +1123,49 @@ func GetCounts(a *app.App) Counts {
 	c.Waiting = len(w)
 	accs, _ := a.Store.Accounts()
 	for _, x := range accs {
-		if x.LastError != "" {
+		if e := strings.Join(nonEmpty(x.LastError, prefixed("chat: ", x.ChatError)), "; "); e != "" {
 			if c.Errors == nil {
 				c.Errors = map[string]string{}
 			}
-			c.Errors[x.Name] = x.LastError
+			c.Errors[x.Name] = e
+		}
+		if n := a.Store.PendingCount(x.Name); n > 0 {
+			if c.CatchingUp == nil {
+				c.CatchingUp = map[string]int{}
+			}
+			c.CatchingUp[x.Name] = n
 		}
 	}
+	c.MailWaits = map[string]string{}
+	for _, x := range accs {
+		if until := a.GmailRest(x.Name); time.Now().Before(until) {
+			c.MailWaits[x.Name] = "Gmail asked narada to slow down; goes on at " + until.Format("15:04")
+		} else if x.MailWait != "" {
+			c.MailWaits[x.Name] = x.MailWait
+		}
+	}
+	c.SetAside = map[string]int{}
+	for _, x := range accs {
+		if n := a.Store.SetAside(x.Name); n > 0 {
+			c.SetAside[x.Name] = n
+		}
+	}
+	if c.CatchingUp == nil {
+		c.CatchingUp = map[string]int{}
+	}
+	if c.Errors == nil {
+		c.Errors = map[string]string{}
+	}
+	for _, x := range accs {
+		if n := a.Store.SignInWaits(x.Name); n > 0 {
+			c.WaitingSignIn += n
+			if c.Errors[x.Name] == "" {
+				c.Errors[x.Name] = google.SignedOut + ": run narada auth add " + x.Name
+			}
+		}
+	}
+	c.Queued, c.Refused = a.Store.MailActionCounts("")
+	c.Retrying = a.Store.RetryingSends()
 	return c
 }
 
@@ -1051,8 +1194,17 @@ func status(a *app.App, args []string) error {
 		if c.WhatsApp > 0 {
 			parts = append(parts, fmt.Sprintf("󰖣 %d", c.WhatsApp))
 		}
-		if len(c.Errors) > 0 && len(parts) == 0 {
-			parts = append(parts, "󰇮 !")
+		behind := 0
+		for _, n := range c.CatchingUp {
+			behind += n
+		}
+		if behind > 0 {
+			parts = append(parts, fmt.Sprintf("󰇮 ↓%d", behind)) // catching up: on its way, nothing to do
+		}
+		if c.Refused > 0 {
+			parts = append(parts, fmt.Sprintf("#[fg=#{?@red,#{@red},red}]󰇮 ✗%d#[default]", c.Refused)) // needs you
+		} else if len(c.Errors) > 0 {
+			parts = append(parts, "#[fg=#{?@red,#{@red},red}]󰇮 !#[default]") // narada doctor says what
 		}
 		fmt.Print(strings.Join(parts, "  "))
 		return nil
@@ -1063,6 +1215,24 @@ func status(a *app.App, args []string) error {
 	}
 	if c.Waiting > 0 {
 		fmt.Printf("waiting for your approval: %d (narada approve)\n", c.Waiting)
+	}
+	for acc, n := range c.CatchingUp {
+		fmt.Printf("%s: catching up, %s still to download\n", acc, plural(n, "thread", "threads"))
+	}
+	for acc, why := range c.MailWaits {
+		fmt.Printf("%s: %s; it goes on by itself\n", acc, why)
+	}
+	if c.Queued > 0 {
+		fmt.Printf("on their way to Gmail: changes to %s (narada mail queue)\n", plural(c.Queued, "thread", "threads"))
+	}
+	if c.Refused > 0 {
+		fmt.Printf("Gmail refused %s (narada mail queue)\n", plural(c.Refused, "change", "changes"))
+	}
+	if c.Retrying > 0 {
+		fmt.Printf("sends going again by themselves: %d (narada outbox)\n", c.Retrying)
+	}
+	if c.WaitingSignIn > 0 {
+		fmt.Printf("waiting for you to sign in again: %d (narada auth add)\n", c.WaitingSignIn)
 	}
 	for acc, e := range c.Errors {
 		fmt.Printf("%s: %s\n", acc, e)
@@ -1090,21 +1260,68 @@ func syncCmd(a *app.App, args []string) error {
 		return errors.New("no account yet: run `narada auth add work`")
 	}
 	var failed bool
+	tty := isTerminal(os.Stderr)
 	for _, n := range names {
 		start := time.Now()
+		if until := a.GmailRest(n); time.Now().Before(until) {
+			fmt.Fprintf(os.Stderr, "%s: Gmail asked narada to slow down; waiting until %s…\n", n, until.Format("15:04:05"))
+		}
+		if tty {
+			a.Progress = func(done, total int) {
+				fmt.Fprintf(os.Stderr, "\r%s: %d/%d threads…\033[K", n, done, total)
+			}
+		}
 		_, err := a.SyncMail(ctx, n)
+		a.Progress = nil
+		if tty {
+			fmt.Fprint(os.Stderr, "\r\033[K")
+		}
+		if errors.Is(err, app.ErrBusy) {
+			// the background sync holds this account: say so, never "synced"
+			msg := "the background sync is syncing it now"
+			if acc, _ := a.Store.Account(n); acc.MailWait != "" {
+				msg += " (" + acc.MailWait + ")"
+			}
+			if left := a.Store.PendingCount(n); left > 0 {
+				msg += "; " + plural(left, "thread", "threads") + " still to come (narada mail queue)"
+			}
+			fmt.Fprintf(os.Stderr, "%s: %s\n", n, msg)
+			_, _ = a.SyncChat(ctx, n)
+			continue
+		}
 		if err == nil {
 			_, err = a.SyncChat(ctx, n)
 		}
 		if err != nil {
+			acc, _ := a.Store.Account(n)
+			if google.IsTransient(err) {
+				// passing: it goes on by itself; not a failure
+				msg := firstNonEmpty(acc.MailWait, err.Error())
+				if left := a.Store.PendingCount(n); left == 1 {
+					msg += "; 1 thread still to come, it downloads by itself (narada mail queue)"
+				} else if left > 1 {
+					msg += fmt.Sprintf("; %d threads still to come, they download by themselves (narada mail queue)", left)
+				} else {
+					msg += "; it goes on by itself"
+				}
+				fmt.Fprintf(os.Stderr, "%s: %s\n", n, msg)
+				continue
+			}
 			failed = true
-			fmt.Fprintf(os.Stderr, "%s: %v\n", n, err)
+			fmt.Fprintf(os.Stderr, "%s: %s\n", n, firstNonEmpty(acc.LastError, acc.ChatError, err.Error()))
+			continue
+		}
+		if left := a.Store.PendingCount(n); left > 0 {
+			fmt.Fprintf(os.Stderr, "%s: newest mail in (%s); %s still to come, by itself (narada mail queue)\n",
+				n, time.Since(start).Round(100*time.Millisecond), plural(left, "older changed thread", "older changed threads"))
 			continue
 		}
 		fmt.Fprintf(os.Stderr, "%s: synced in %s\n", n, time.Since(start).Round(100*time.Millisecond))
 	}
 	if !a.DaemonRunning() {
-		a.DeliverDue(ctx) // nobody else sends what is due
+		// nobody else sends what is due, or takes queued mail changes
+		a.DeliverDue(ctx)
+		a.FlushMailChanges(ctx)
 	}
 	if failed {
 		return exitError{1, ""}
@@ -1157,10 +1374,10 @@ func outbox(a *app.App, args []string) error {
 		if err := a.Cancel(id); err != nil {
 			return err
 		}
-		fmt.Println("cancelled")
+		fmt.Println("cancelled, " + a.AfterCancel(id))
 		return nil
 	}
-	fs := flags("narada outbox", "narada outbox [--json]\nnarada outbox cancel <id>\nnarada outbox reschedule <id> <when>\n\nSends of the last week and scheduled ones: waiting for approval, scheduled, in the undo window, sent, failed.")
+	fs := flags("narada outbox", "narada outbox [--json]\nnarada outbox cancel <id>\nnarada outbox reschedule <id> <when>\n\nSends of the last week and scheduled ones: waiting for approval, scheduled, in the undo window, retrying (a passing failure; it goes again by itself), sent, failed.")
 	asJSON := fs.Bool("json", false, "JSON output")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -1188,14 +1405,288 @@ func outbox(a *app.App, args []string) error {
 			what = strings.TrimSpace(what + " 📎 " + f.Name)
 		}
 		status := it.Status
+		if it.Status == store.StatusQueued && it.Error != "" {
+			status = "retrying"
+		}
 		if it.Status == store.StatusQueued && it.Out.ScheduledFor > 0 {
 			status = "scheduled"
 			what += "  ⏰ " + app.SendTime(time.UnixMilli(it.Out.ScheduledFor), time.Now())
 		}
 		fmt.Printf("#%-4d %-9s %-5s %-6s %-28.28s %s\n", it.ID, status, it.Kind, it.Origin, to, what)
-		if it.Error != "" {
+		if it.Error != "" && it.Status != store.StatusCancelled && it.Status != store.StatusSent {
 			fmt.Printf("      %s\n", it.Error)
 		}
 	}
 	return nil
 }
+
+// ------------------------------------------------------------ mail queue
+
+// describeChange says what a mail change does, in words.
+func describeChange(x store.MailAction) string {
+	switch x.Op {
+	case store.OpTrash:
+		return "trash"
+	case store.OpUntrash:
+		return "untrash"
+	}
+	words := map[string][2]string{"UNREAD": {"unread", "read"}, "INBOX": {"unarchive", "archive"}, "STARRED": {"star", "unstar"}}
+	var parts []string
+	for _, l := range x.Add {
+		if w, ok := words[l]; ok {
+			parts = append(parts, w[0])
+		} else {
+			parts = append(parts, "label +"+l)
+		}
+	}
+	for _, l := range x.Remove {
+		if w, ok := words[l]; ok {
+			parts = append(parts, w[1])
+		} else {
+			parts = append(parts, "label -"+l)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// queueState is a change's state in the words `mail queue` uses, in text
+// and JSON alike: waiting, sending, refused, done.
+func queueState(x store.MailAction) string {
+	switch x.State {
+	case store.ActionRunning:
+		return "sending"
+	case store.ActionFailed:
+		return "refused"
+	case store.ActionDone:
+		return "done"
+	}
+	return "waiting"
+}
+
+const queueHelp = `narada mail queue [--json]
+narada mail queue retry <id>
+narada mail queue cancel <id>
+narada mail queue refetch
+
+Work waiting for Gmail: threads a sync is still downloading, and changes
+(read, archive, star, labels, trash) Gmail hasn't taken yet. Those go by
+themselves. A change Gmail refused for good is put back here as it was and
+stays listed with Gmail's reason until you retry or cancel it.
+  retry <id>   send a refused change again, or a waiting one now
+  cancel <id>  drop a waiting change (undone here) or a refused one
+  refetch      try the threads set aside (Gmail kept failing to give them) again
+`
+
+func mailQueue(a *app.App, args []string) error {
+	if len(args) > 0 && args[0] == "refetch" {
+		if len(args) > 1 {
+			return usageError("mail queue refetch takes no arguments")
+		}
+		n, err := a.Store.RefetchSetAside("")
+		if err != nil {
+			return err
+		}
+		a.Settle()
+		switch n {
+		case 0:
+			fmt.Println("nothing set aside: every thread downloads normally")
+		case 1:
+			fmt.Println("1 thread back in the queue; the next sync tries it again")
+		default:
+			fmt.Printf("%d threads back in the queue; the next sync tries them again\n", n)
+		}
+		return nil
+	}
+	if len(args) > 0 && (args[0] == "retry" || args[0] == "cancel") {
+		if len(args) != 2 {
+			return usageError("mail queue %s needs a change id (narada mail queue lists them)", args[0])
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(args[1], "#"), 10, 64)
+		if err != nil {
+			return usageError("bad change id %q (narada mail queue lists them)", args[1])
+		}
+		x, err := a.Store.MailAction(id)
+		if err != nil {
+			return fmt.Errorf("no change #%d (narada mail queue lists them)", id)
+		}
+		if args[0] == "cancel" {
+			if err := a.CancelMailChange(id); err != nil {
+				return err
+			}
+			if x.State == store.ActionFailed {
+				fmt.Printf("Dropped #%d (%s, %s); it was already back as it was\n", id, describeChange(x), plural(len(x.Threads), "thread", "threads"))
+			} else {
+				fmt.Printf("Cancelled #%d (%s, %s): undone here; Gmail never got it\n", id, describeChange(x), plural(len(x.Threads), "thread", "threads"))
+			}
+			return nil
+		}
+		ctx, cancel := ctxSignal()
+		defer cancel()
+		if x.State == store.ActionQueued {
+			_ = a.Store.DeferMailAction(id, 0) // its turn is now
+			a.FlushMailChanges(ctx)
+			x, _ = a.Store.MailAction(id)
+			if x.State == store.ActionDone {
+				fmt.Printf("#%d went to Gmail\n", id)
+			} else {
+				next := ""
+				if x.NextAt > time.Now().UnixMilli() {
+					next = "; next try " + time.UnixMilli(x.NextAt).Format("15:04:05")
+				}
+				fmt.Printf("#%d waits: %s%s, it goes by itself\n", id, firstNonEmpty(x.Error, "Gmail hasn't taken it yet"), next)
+			}
+			return nil
+		}
+		err = a.RetryMailChange(ctx, id)
+		switch {
+		case err == nil:
+			fmt.Printf("#%d went to Gmail\n", id)
+		case app.IsQueued(err):
+			a.Settle()
+			fmt.Printf("#%d: %v\n", id, err)
+		default:
+			return err
+		}
+		return nil
+	}
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Print(queueHelp)
+		return nil
+	}
+	fs := flags("narada mail queue", queueHelp)
+	asJSON := fs.Bool("json", false, "JSON output")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usageError("unknown mail queue command %q: retry <id>, cancel <id> or refetch", pos[0])
+	}
+	_ = a.Store.RecoverMailActions() // what a dead process left "sending"
+	acts, err := a.Store.MailActions()
+	if err != nil {
+		return err
+	}
+	// done ones only while fresh (the last hour) and when they did something
+	var show []store.MailAction
+	for _, x := range acts {
+		if x.State == store.ActionDone && (x.DoneCount == 0 || time.Since(time.UnixMilli(x.Created)) > time.Hour) {
+			continue
+		}
+		show = append(show, x)
+	}
+	accs, _ := a.Store.Accounts()
+	if *asJSON {
+		type accOut struct {
+			Account    string `json:"account"`
+			CatchingUp int    `json:"catching_up"`
+			SetAside   int    `json:"set_aside"`
+		}
+		type change struct {
+			ID      int64    `json:"id"`
+			Account string   `json:"account"`
+			What    string   `json:"what"`
+			State   string   `json:"state"`
+			Threads []string `json:"threads"`
+			Done    int      `json:"done"`
+			Add     []string `json:"add"`
+			Remove  []string `json:"remove"`
+			Error   string   `json:"error"`
+			NextTry string   `json:"next_try"`
+		}
+		out := struct {
+			Accounts []accOut `json:"accounts"`
+			Changes  []change `json:"changes"`
+		}{Accounts: []accOut{}, Changes: []change{}}
+		for _, x := range accs {
+			out.Accounts = append(out.Accounts, accOut{x.Name, a.Store.PendingCount(x.Name), a.Store.SetAside(x.Name)})
+		}
+		for _, x := range show {
+			c := change{ID: x.ID, Account: x.Account, What: describeChange(x), State: queueState(x), Threads: nonNilList(x.Threads),
+				Done: x.DoneCount, Add: nonNilList(x.Add), Remove: nonNilList(x.Remove), Error: x.Error}
+			if x.State == store.ActionQueued && x.NextAt > time.Now().UnixMilli() {
+				c.NextTry = time.UnixMilli(x.NextAt).Format(time.RFC3339)
+			}
+			out.Changes = append(out.Changes, c)
+		}
+		return printJSON(out)
+	}
+	quiet := true
+	for _, x := range accs {
+		if n := a.Store.PendingCount(x.Name); n > 0 {
+			quiet = false
+			fmt.Printf("%s: catching up, %s still to download (newest first)\n", x.Name, plural(n, "thread", "threads"))
+		}
+		if n := a.Store.SetAside(x.Name); n > 0 {
+			quiet = false
+			it := "them"
+			if n == 1 {
+				it = "it"
+			}
+			fmt.Printf("%s: %s set aside: Gmail kept failing to give %s (narada mail queue refetch tries again)\n", x.Name, plural(n, "thread", "threads"), it)
+		}
+	}
+	for _, x := range show {
+		quiet = false
+		var state string
+		switch x.State {
+		case store.ActionDone:
+			state = "done      " + plural(x.DoneCount, "thread", "threads")
+		case store.ActionFailed:
+			state = "refused   " + plural(len(x.Threads), "thread", "threads")
+		case store.ActionRunning:
+			state = "sending   " + plural(len(x.Threads), "thread", "threads") + " left"
+		default:
+			state = "waiting   " + plural(len(x.Threads), "thread", "threads")
+			if x.NextAt > time.Now().UnixMilli() {
+				state += ", next try " + time.UnixMilli(x.NextAt).Format("15:04:05")
+			}
+		}
+		fmt.Printf("#%-4d %-8s %-12s %s\n", x.ID, x.Account, describeChange(x), state)
+		if x.Error != "" {
+			fmt.Printf("      %s\n", x.Error)
+		}
+		if x.State == store.ActionFailed {
+			fmt.Printf("      narada mail queue retry %d · narada mail queue cancel %d\n", x.ID, x.ID)
+		}
+	}
+	if quiet {
+		fmt.Println("nothing waiting: Gmail has everything")
+	} else if !a.DaemonRunning() {
+		fmt.Fprintln(os.Stderr, "narada: the background sync isn't running: waiting work goes when narada runs (narada service install)")
+	}
+	return nil
+}
+
+func nonNilList(x []string) []string {
+	if x == nil {
+		return []string{}
+	}
+	return x
+}
+
+func nonEmpty(xs ...string) []string {
+	var out []string
+	for _, x := range xs {
+		if x != "" {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func prefixed(p, s string) string {
+	if s == "" {
+		return ""
+	}
+	return p + s
+}
+
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }

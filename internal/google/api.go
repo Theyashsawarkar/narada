@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Theyashsawarkar/narada/internal/chatfmt"
@@ -28,35 +29,189 @@ type Client struct {
 	quota *bucket
 }
 
-// Gmail allows 15,000 "quota units" a minute per user (threads.get is 10,
-// history.list 2, send 100). narada spends at most 40 a second (2,400 a
-// minute) with a burst of 200, far under it even with several processes.
+// Gmail allows 15,000 "quota units" a minute per user on paper
+// (threads.get is 10, history.list 2, send 100), but a Cloud project can
+// have less, and Google enforces it over short windows. narada starts at
+// 40 a second with a burst of 200 and adapts: every rate-limit answer
+// halves the rate (down to 2 a second, once per refusal) and pauses Gmail
+// calls for the rest of Google's minute, for every narada of the account;
+// ten seconds without one earn 1 unit a second back. It never needs tuning
+// and never hammers a limit it has already hit.
 type bucket struct {
 	mu     sync.Mutex
 	tokens float64
 	last   time.Time
+	rate   float64   // units a second now; 0 = not started (maxRate)
+	calm   time.Time // since when no rate limit (the rate recovers from it)
+	// normalWaiting counts your own calls waiting for their turn: while
+	// any waits, background calls take nothing (a 100-unit send is never
+	// starved by 10-unit downloads)
+	normalWaiting int
+	until         time.Time // no Gmail calls before this (after a rate limit)
+	hits          int       // rate limits seen, for Throttled
+	// shared, when set, is a small file every narada for this account
+	// reads and writes: Google's "rest" holds for all of them, not just
+	// the process that heard it
+	shared  string
+	sharedM time.Time // its mtime when last read
 }
 
-const (
-	unitsPerSecond = 40
-	unitsBurst     = 200
+// readShared takes up a rest (and the rate) another narada wrote. Called
+// with b.mu held.
+func (b *bucket) readShared() {
+	if b.shared == "" {
+		return
+	}
+	st, err := os.Stat(b.shared)
+	if err != nil || !st.ModTime().After(b.sharedM) {
+		return
+	}
+	b.sharedM = st.ModTime()
+	data, err := os.ReadFile(b.shared)
+	if err != nil {
+		return
+	}
+	var until int64
+	var rate float64
+	if _, err := fmt.Sscan(string(data), &until, &rate); err != nil {
+		return
+	}
+	if u := time.UnixMilli(until); u.After(b.until) {
+		b.until = u
+		b.tokens = 0
+	}
+	if rate >= minRate && (b.rate == 0 || rate < b.rate) && time.Now().Before(time.UnixMilli(until).Add(10*time.Minute)) {
+		b.rate = rate
+		b.calm = time.UnixMilli(until) // it earns the rate back from the rest's end, as the one that heard it
+	}
+}
+
+// writeShared tells the other naradas. Called with b.mu held.
+func (b *bucket) writeShared() {
+	if b.shared == "" {
+		return
+	}
+	tmp := b.shared + ".new"
+	if os.WriteFile(tmp, []byte(fmt.Sprintf("%d %g\n", b.until.UnixMilli(), b.rate)), 0o600) == nil && os.Rename(tmp, b.shared) == nil {
+		if st, err := os.Stat(b.shared); err == nil {
+			b.sharedM = st.ModTime()
+		}
+	}
+}
+
+// ReadPace reads a shared pace file (ShareQuota) without a client: until
+// when Gmail rests (zero when it doesn't).
+func ReadPace(path string) (until time.Time) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}
+	}
+	var ms int64
+	var rate float64
+	if _, err := fmt.Sscan(string(data), &ms, &rate); err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// ShareQuota makes this client's Gmail pacing shared with every narada
+// using the same file (one per account).
+func (c *Client) ShareQuota(path string) {
+	if c.quota != nil {
+		c.quota.mu.Lock()
+		c.quota.shared = path
+		c.quota.mu.Unlock()
+	}
+}
+
+var (
+	maxRate    = 40.0
+	minRate    = 2.0
+	unitsBurst = 200.0
 )
 
-func (b *bucket) take(ctx context.Context, n float64) error {
+const (
+	// limitPause is how long Gmail rests after a rate limit: Google's
+	// window is a minute
+	limitPause = 60 * time.Second
+)
+
+// SetPaceForTest sets the fastest pace and the burst (units a second,
+// units), makes in-call retries wait a millisecond, and returns what puts
+// them back: tests run against a fake that
+// has no limit to protect.
+func SetPaceForTest(rate, burst float64) (restore func()) {
+	r, b, rb := maxRate, unitsBurst, retryBase
+	maxRate, unitsBurst, retryBase = rate, burst, time.Millisecond
+	return func() { maxRate, unitsBurst, retryBase = r, b, rb }
+}
+
+// retryBase is the first in-call retry's wait (tests shorten it).
+var retryBase = time.Second
+
+// RateLimitPause is limitPause; tests shorten it.
+var RateLimitPause = limitPause
+
+// lowReserve is what a low-priority call (a catch-up download) leaves in
+// the bucket: your own changes and sends never wait behind a catch-up in
+// the same process. Each narada has its own bucket (only the rest after a
+// rate limit and the rate are shared), so the daemon's catch-up can still
+// take quota a screen's change wanted: a little latency, never a loss.
+const lowReserve = 60.0
+
+type lowKey struct{}
+
+// LowPriority marks calls made with ctx as background work (catch-up
+// downloads): they leave room in Gmail's pace for what you do.
+func LowPriority(ctx context.Context) context.Context { return context.WithValue(ctx, lowKey{}, true) }
+
+func lowPriority(ctx context.Context) bool { v, _ := ctx.Value(lowKey{}).(bool); return v }
+
+func (b *bucket) take(ctx context.Context, n float64, low bool) error {
+	need := n
+	if low {
+		need = n + min(lowReserve, unitsBurst/2)
+	}
+	waiting := false
+	defer func() {
+		if waiting {
+			b.mu.Lock()
+			b.normalWaiting--
+			b.mu.Unlock()
+		}
+	}()
 	for {
 		b.mu.Lock()
+		if !low && !waiting {
+			b.normalWaiting++
+			waiting = true
+		}
+		b.readShared()
 		now := time.Now()
+		if b.rate == 0 {
+			b.rate = maxRate
+		}
 		if b.last.IsZero() {
 			b.tokens, b.last = unitsBurst, now
 		}
-		b.tokens = min(unitsBurst, b.tokens+now.Sub(b.last).Seconds()*unitsPerSecond)
-		b.last = now
-		if b.tokens >= n {
-			b.tokens -= n
-			b.mu.Unlock()
-			return nil
+		var wait time.Duration
+		if now.Before(b.until) {
+			wait = b.until.Sub(now)
+			b.last = b.until // nothing accrues while paused
+		} else {
+			b.recover(now)
+			b.tokens = min(unitsBurst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+			b.last = now
+			if b.tokens >= need && !(low && b.normalWaiting > 0) {
+				b.tokens -= n
+				b.mu.Unlock()
+				return nil
+			}
+			wait = time.Duration((need - b.tokens) / b.rate * float64(time.Second))
+			if low && b.normalWaiting > 0 {
+				wait = max(wait, 50*time.Millisecond) // look again once yours went
+			}
 		}
-		wait := time.Duration((n - b.tokens) / unitsPerSecond * float64(time.Second))
 		b.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -66,11 +221,83 @@ func (b *bucket) take(ctx context.Context, n float64) error {
 	}
 }
 
+// limited is told that Google said "too fast": halve the rate, empty the
+// bucket and rest for Google's window.
+func (b *bucket) limited(retryAfter time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// read, decide and write as one step for every narada at once: two
+	// processes hearing "too fast" together halve the rate once
+	if b.shared != "" {
+		if f, err := os.OpenFile(b.shared+".lock", os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+			if syscall.Flock(int(f.Fd()), syscall.LOCK_EX) == nil {
+				defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }()
+			} else {
+				f.Close()
+			}
+		}
+		b.sharedM = time.Time{} // read it whatever its time says
+	}
+	b.readShared() // another narada may have started this rest already
+	if b.rate == 0 {
+		b.rate = maxRate
+	}
+	if time.Now().After(b.until) {
+		// once per rest: calls already on their way when Google said
+		// "too fast" answer the same, and don't halve it again
+		b.rate = max(minRate, b.rate/2)
+		b.hits++
+	}
+	b.tokens = 0
+	rest := max(RateLimitPause, retryAfter)
+	if u := time.Now().Add(rest); u.After(b.until) {
+		b.until = u
+	}
+	b.last = b.until // no burst saved up over the rest
+	b.calm = b.until
+	b.writeShared()
+}
+
+// recover earns the rate back with time: 1 unit a second more for every
+// 10 seconds without a rate limit, up to full speed. Called with b.mu held.
+func (b *bucket) recover(now time.Time) {
+	if b.calm.IsZero() || b.rate >= maxRate {
+		b.calm = now
+		return
+	}
+	if steps := now.Sub(b.calm) / recoverStep; steps > 0 {
+		b.rate = min(maxRate, b.rate+float64(steps))
+		b.calm = b.calm.Add(steps * recoverStep)
+	}
+}
+
+// recoverStep is how long without a rate limit earns 1 unit a second.
+var recoverStep = 10 * time.Second
+
+// Throttled says how hard narada is holding back on Gmail: the rate it
+// allows itself (units a second; 40 is full speed) and until when it
+// rests after Google's last rate limit.
+func (c *Client) Throttled() (rate float64, until time.Time) {
+	if c.quota == nil {
+		return maxRate, time.Time{}
+	}
+	c.quota.mu.Lock()
+	defer c.quota.mu.Unlock()
+	c.quota.readShared()
+	r := c.quota.rate
+	if r == 0 {
+		r = maxRate
+	}
+	return r, c.quota.until
+}
+
 // gmailCost is Gmail's quota cost of a call (from its usage limits page).
 func gmailCost(method, u string) float64 {
 	switch {
 	case strings.Contains(u, "/messages/send") || strings.Contains(u, "/drafts/send"):
 		return 100
+	case strings.Contains(u, "/batchModify"):
+		return 50
 	case strings.Contains(u, "/history"):
 		return 2
 	case strings.Contains(u, "/profile") || strings.Contains(u, "/labels"):
@@ -97,7 +324,7 @@ func (e *APIError) Error() string {
 	case strings.Contains(e.Message, "Chat app not found"):
 		return "Google Chat isn't set up in your Cloud project: open Google Chat API → Configuration, fill in an app name, avatar URL and description, save, and wait a few minutes"
 	case strings.Contains(e.Message, "Quota exceeded") || strings.Contains(e.Message, "ateLimitExceeded"):
-		return "Google is rate-limiting narada for a minute; it slows down and retries by itself"
+		return "Gmail asked narada to slow down; it goes on by itself"
 	case strings.Contains(e.Message, "has not been used in project") || strings.Contains(e.Message, "is disabled"):
 		api := "an API"
 		for _, n := range []string{"Gmail API", "People API", "Google Chat API"} {
@@ -109,7 +336,7 @@ func (e *APIError) Error() string {
 	}
 	switch e.Status {
 	case 401:
-		return "Google refused the sign-in (" + e.Message + "); run narada auth add again"
+		return SignedOut + " (" + e.Message + "): run narada auth add"
 	case 403:
 		return "Google said no: " + e.Message
 	}
@@ -151,12 +378,25 @@ func (c *Client) do(ctx context.Context, method, u string, body, out any) error 
 // raw sends payload (nil for none) and returns the response body, with
 // Gmail's quota pacing and retries on rate limits and server errors.
 func (c *Client) raw(ctx context.Context, method, u, ctype string, payload []byte) ([]byte, error) {
-	if strings.HasPrefix(u, c.gmail) && c.quota != nil || strings.Contains(u, "/upload/gmail/") && c.quota != nil {
-		if err := c.quota.take(ctx, gmailCost(method, u)); err != nil {
-			return nil, err
-		}
-	}
+	gmail := c.quota != nil && (strings.HasPrefix(u, c.gmail) || strings.Contains(u, "/upload/gmail/"))
+	outer := ctx
 	for attempt := 0; ; attempt++ {
+		// every attempt costs quota, a retry too; waiting for its turn
+		// isn't part of the call's time
+		if gmail {
+			if err := c.quota.take(outer, gmailCost(method, u), lowPriority(outer)); err != nil {
+				return nil, err
+			}
+		}
+		ctx := outer
+		if _, ok := outer.Deadline(); !ok {
+			// every call ends some time: 2 minutes, plus a second for
+			// every 50 kB it sends (a slow link still gets a big upload
+			// through)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(outer, 2*time.Minute+time.Duration(len(payload)/50_000)*time.Second)
+			defer cancel()
+		}
 		var rd io.Reader
 		if payload != nil {
 			rd = bytes.NewReader(payload)
@@ -176,6 +416,11 @@ func (c *Client) raw(ctx context.Context, method, u, ctype string, payload []byt
 				code = resp.StatusCode
 			}
 			fmt.Fprintf(os.Stderr, "narada http: %s %s %d %v\n", method, strings.SplitN(u, "?", 2)[0], code, time.Since(t0).Round(time.Millisecond))
+			if resp != nil && resp.StatusCode/100 != 2 {
+				peek, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+				resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
+				fmt.Fprintf(os.Stderr, "narada http: Retry-After=%q body: %s\n", resp.Header.Get("Retry-After"), bytes.TrimSpace(peek))
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -184,11 +429,29 @@ func (c *Client) raw(ctx context.Context, method, u, ctype string, payload []byt
 		resp.Body.Close()
 		limited := resp.StatusCode == 429 || resp.StatusCode == 403 && bytes.Contains(data, []byte("ateLimitExceeded")) ||
 			resp.StatusCode == 403 && bytes.Contains(data, []byte("Quota exceeded"))
-		if (limited || resp.StatusCode >= 500) && attempt < 5 {
-			// back off: 2, 4, 8, 16, 32 s, or what Google asks for
-			wait := time.Duration(2<<attempt) * time.Second
-			if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && ra > 0 {
-				wait = time.Duration(ra) * time.Second
+		var retryAfter time.Duration
+		if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && ra > 0 {
+			retryAfter = time.Duration(ra) * time.Second
+		}
+		if gmail {
+			if limited {
+				// the next take waits out Google's window; this call
+				// returns the refusal (its caller's queue tries again)
+				c.quota.limited(retryAfter)
+			}
+		}
+		// a moment's hiccup is retried here, twice, quickly (1 s, 2 s);
+		// anything longer is the callers' queues' business (the sync's
+		// pending threads, the change queue, the outbox), so no call holds
+		// the screen or a sync for long. Chat (no quota pacing) backs off
+		// here on its rate limits too.
+		if (limited || resp.StatusCode >= 500 && safeToRepeat(method, u)) && attempt < 2 && !(limited && gmail) {
+			wait := retryBase << attempt
+			if limited {
+				wait = 4 * retryBase << attempt
+			}
+			if retryAfter > 0 {
+				wait = retryAfter
 			}
 			select {
 			case <-ctx.Done():
@@ -212,6 +475,23 @@ func (c *Client) raw(ctx context.Context, method, u, ctype string, payload []byt
 		}
 		return data, nil
 	}
+}
+
+// safeToRepeat: a call that does the same thing however often it is
+// made, so a 5xx (which may come after Google did it) can be retried
+// here. A send, a post without a request id, a new draft or an upload
+// can't: the outbox retries those, after checking they didn't go.
+func safeToRepeat(method, u string) bool {
+	switch method {
+	case "GET", "PUT", "DELETE", "HEAD":
+		return true
+	}
+	for _, s := range []string{"/modify", "/batchModify", "/trash", "/untrash", "requestId="} {
+		if strings.Contains(u, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // NARADA_DEBUG_HTTP=1 logs every request (method, URL without the query,
@@ -343,6 +623,24 @@ func (c *Client) ListThreads(ctx context.Context, q string, labels []string, max
 	return ids, nil
 }
 
+// SentWithID finds a message by its Message-ID header (a send narada
+// made): its id, or "" when Gmail has none.
+func (c *Client) SentWithID(ctx context.Context, messageID string) (string, error) {
+	v := url.Values{"q": {"rfc822msgid:" + strings.Trim(messageID, "<>")}, "maxResults": {"1"}, "includeSpamTrash": {"true"}}
+	var r struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	if err := c.do(ctx, "GET", c.gmail+"/users/me/messages?"+v.Encode(), nil, &r); err != nil {
+		return "", err
+	}
+	if len(r.Messages) == 0 {
+		return "", nil
+	}
+	return r.Messages[0].ID, nil
+}
+
 func (c *Client) GetThread(ctx context.Context, id string) (GmailThread, error) {
 	var t GmailThread
 	err := c.do(ctx, "GET", c.gmail+"/users/me/threads/"+url.PathEscape(id)+"?format=full", nil, &t)
@@ -352,9 +650,60 @@ func (c *Client) GetThread(ctx context.Context, id string) (GmailThread, error) 
 // History returns the threads touched since historyID and the new
 // history id. A 404 means the id is too old: sync from scratch.
 func (c *Client) History(ctx context.Context, historyID string) (threads []string, newID string, err error) {
+	ch, newID, err := c.Changes(ctx, historyID)
+	if err != nil {
+		return nil, "", err
+	}
 	seen := map[string]bool{}
+	for _, id := range ch.Threads {
+		if !seen[id] {
+			seen[id] = true
+			threads = append(threads, id)
+		}
+	}
+	for _, l := range ch.Labels {
+		if !seen[l.ThreadID] {
+			seen[l.ThreadID] = true
+			threads = append(threads, l.ThreadID)
+		}
+	}
+	return threads, newID, nil
+}
+
+// LabelChange is a change Gmail's feed reports as labels only: a message
+// got or lost labels, nothing else (narada can apply it without
+// downloading the thread).
+type LabelChange struct {
+	MsgID, ThreadID string
+	Add, Remove     []string
+	// HistoryID is the change's place in Gmail's feed (its version)
+	HistoryID int64
+}
+
+// Changes is what Gmail's change feed says happened since a history id:
+// threads with messages added or deleted (or changed in a way it doesn't
+// say: to download), and label changes, in order.
+type Changes struct {
+	Threads []string
+	Labels  []LabelChange
+	// Deleted: threads that lost messages (their copy here is stale,
+	// whatever version it carries)
+	Deleted []string
+}
+
+// Changes reads Gmail's change feed since historyID. A 404 means the id
+// is too old: sync from scratch.
+func (c *Client) Changes(ctx context.Context, historyID string) (ch Changes, newID string, err error) {
 	page := ""
 	newID = historyID
+	type msg struct {
+		ID       string `json:"id"`
+		ThreadID string `json:"threadId"`
+	}
+	type labelled struct {
+		Message  msg      `json:"message"`
+		LabelIDs []string `json:"labelIds"`
+	}
 	for {
 		v := url.Values{"startHistoryId": {historyID}, "maxResults": {"500"}}
 		if page != "" {
@@ -362,45 +711,106 @@ func (c *Client) History(ctx context.Context, historyID string) (threads []strin
 		}
 		var r struct {
 			History []struct {
-				Messages []struct {
-					ThreadID string `json:"threadId"`
-				} `json:"messages"`
+				ID              string                  `json:"id"`
+				Messages        []msg                   `json:"messages"`
+				MessagesAdded   []struct{ Message msg } `json:"messagesAdded"`
+				MessagesDeleted []struct{ Message msg } `json:"messagesDeleted"`
+				LabelsAdded     []labelled              `json:"labelsAdded"`
+				LabelsRemoved   []labelled              `json:"labelsRemoved"`
 			} `json:"history"`
 			HistoryID     string `json:"historyId"`
 			NextPageToken string `json:"nextPageToken"`
 		}
 		if err := c.do(ctx, "GET", c.gmail+"/users/me/history?"+v.Encode(), nil, &r); err != nil {
-			return nil, "", err
+			return Changes{}, "", err
 		}
 		for _, h := range r.History {
-			for _, m := range h.Messages {
-				if !seen[m.ThreadID] {
-					seen[m.ThreadID] = true
-					threads = append(threads, m.ThreadID)
+			typed := len(h.MessagesAdded)+len(h.MessagesDeleted)+len(h.LabelsAdded)+len(h.LabelsRemoved) > 0
+			if !typed {
+				for _, m := range h.Messages { // a record of no known kind: download
+					ch.Threads = append(ch.Threads, m.ThreadID)
 				}
+				continue
+			}
+			for _, m := range h.MessagesAdded {
+				ch.Threads = append(ch.Threads, m.Message.ThreadID)
+			}
+			for _, m := range h.MessagesDeleted {
+				ch.Threads = append(ch.Threads, m.Message.ThreadID)
+				ch.Deleted = append(ch.Deleted, m.Message.ThreadID)
+			}
+			hid, _ := strconv.ParseInt(h.ID, 10, 64)
+			for _, l := range h.LabelsAdded {
+				ch.Labels = append(ch.Labels, LabelChange{MsgID: l.Message.ID, ThreadID: l.Message.ThreadID, Add: l.LabelIDs, HistoryID: hid})
+			}
+			for _, l := range h.LabelsRemoved {
+				ch.Labels = append(ch.Labels, LabelChange{MsgID: l.Message.ID, ThreadID: l.Message.ThreadID, Remove: l.LabelIDs, HistoryID: hid})
 			}
 		}
 		if r.HistoryID != "" {
 			newID = r.HistoryID
 		}
 		if r.NextPageToken == "" {
-			return threads, newID, nil
+			return ch, newID, nil
 		}
 		page = r.NextPageToken
 	}
 }
 
 func (c *Client) ModifyThread(ctx context.Context, id string, add, remove []string) error {
+	_, err := c.ModifyThreadV(ctx, id, add, remove)
+	return err
+}
+
+// threadVersion is the historyId of the thread Gmail answers a change of
+// it with: the change's own place in the feed (0 when it doesn't say).
+func threadVersion(r struct {
+	HistoryID string `json:"historyId"`
+}) int64 {
+	v, _ := strconv.ParseInt(r.HistoryID, 10, 64)
+	return v
+}
+
+// ModifyThreadV is ModifyThread that also returns the thread's version
+// right after the change.
+func (c *Client) ModifyThreadV(ctx context.Context, id string, add, remove []string) (int64, error) {
 	body := map[string][]string{"addLabelIds": add, "removeLabelIds": remove}
-	return c.do(ctx, "POST", c.gmail+"/users/me/threads/"+url.PathEscape(id)+"/modify", body, nil)
+	var r struct {
+		HistoryID string `json:"historyId"`
+	}
+	err := c.do(ctx, "POST", c.gmail+"/users/me/threads/"+url.PathEscape(id)+"/modify", body, &r)
+	return threadVersion(r), err
+}
+
+// BatchModify changes labels on up to 1,000 messages in one call (50
+// quota units, against 10 for each thread one by one).
+func (c *Client) BatchModify(ctx context.Context, msgIDs, add, remove []string) error {
+	body := map[string][]string{"ids": msgIDs, "addLabelIds": add, "removeLabelIds": remove}
+	return c.do(ctx, "POST", c.gmail+"/users/me/messages/batchModify", body, nil)
 }
 
 func (c *Client) TrashThread(ctx context.Context, id string) error {
-	return c.do(ctx, "POST", c.gmail+"/users/me/threads/"+url.PathEscape(id)+"/trash", nil, nil)
+	_, err := c.TrashThreadV(ctx, id, true)
+	return err
 }
 
 func (c *Client) UntrashThread(ctx context.Context, id string) error {
-	return c.do(ctx, "POST", c.gmail+"/users/me/threads/"+url.PathEscape(id)+"/untrash", nil, nil)
+	_, err := c.TrashThreadV(ctx, id, false)
+	return err
+}
+
+// TrashThreadV moves a thread to the bin (trash) or out of it, and returns
+// its version right after.
+func (c *Client) TrashThreadV(ctx context.Context, id string, trash bool) (int64, error) {
+	what := "/untrash"
+	if trash {
+		what = "/trash"
+	}
+	var r struct {
+		HistoryID string `json:"historyId"`
+	}
+	err := c.do(ctx, "POST", c.gmail+"/users/me/threads/"+url.PathEscape(id)+what, nil, &r)
+	return threadVersion(r), err
 }
 
 // Send sends a raw message (from mime.Build), in a thread when threadID
@@ -809,6 +1219,13 @@ const chatMarkup = "MARKUP_SYNTAX_MARKDOWN"
 // PostMessage posts text (and files) in a space: in a thread when thread
 // is set, quoting another message when quote is (its name).
 func (c *Client) PostMessage(ctx context.Context, space, text, thread, quote string, files ...json.RawMessage) (string, error) {
+	return c.PostMessageOnce(ctx, "", space, text, thread, quote, files...)
+}
+
+// PostMessageOnce is PostMessage with a request id: Chat answers a second
+// post with the same id with the message the first one made, so a retry
+// after a lost answer never posts twice.
+func (c *Client) PostMessageOnce(ctx context.Context, requestID, space, text, thread, quote string, files ...json.RawMessage) (string, error) {
 	body := map[string]any{"text": chatfmt.ForSend(text), "markupSyntax": chatMarkup}
 	if quote != "" {
 		q, err := c.GetChatMessage(ctx, quote)
@@ -828,10 +1245,17 @@ func (c *Client) PostMessage(ctx context.Context, space, text, thread, quote str
 		}
 		body["attachment"] = atts
 	}
-	u := c.chat + "/" + space + "/messages"
+	v := url.Values{}
 	if thread != "" {
 		body["thread"] = map[string]string{"name": thread}
-		u += "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
+		v.Set("messageReplyOption", "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD")
+	}
+	if requestID != "" {
+		v.Set("requestId", requestID)
+	}
+	u := c.chat + "/" + space + "/messages"
+	if len(v) > 0 {
+		u += "?" + v.Encode()
 	}
 	var r struct {
 		Name string `json:"name"`

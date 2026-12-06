@@ -59,6 +59,13 @@ func callTimeouts(a *app.App) mcp.Middleware {
 			case x := <-done:
 				return x.r, x.err
 			case <-cctx.Done():
+				select {
+				case x := <-done:
+					// it finished: its own end cancels cctx too, and the
+					// select above may pick either; the answer wins
+					return x.r, x.err
+				default:
+				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err() // the agent cancelled it
 				}

@@ -113,7 +113,7 @@ func (a *App) SaveMailAttachment(ctx context.Context, account, msgID string, n i
 	}
 	name, _, id, _, ok := mime.FindAttachment(gm.Payload, n)
 	if !ok {
-		return "", fmt.Errorf("message %s has no attachment %d", msgID, n+1)
+		return "", permanent(fmt.Errorf("message %s has no attachment %d", msgID, n+1))
 	}
 	data, err := c.AttachmentData(ctx, msgID, id)
 	if err != nil {
@@ -174,12 +174,10 @@ func (a *App) ResolveFilesUpTo(files []store.File, max int64) ([]store.File, err
 			keep = append(keep, f)
 			total += f.Size
 		case f.Ref != "":
-			got, err := a.fetchRef(f)
-			if err != nil {
-				return nil, err
-			}
-			keep = append(keep, got)
-			total += got.Size
+			// a forwarded mail's attachment: downloaded when it is sent
+			// (never on the screen's time; a failure is retried there)
+			keep = append(keep, f)
+			total += f.Size
 		default:
 			paths = append(paths, f.Source)
 			voice = append(voice, f.Voice)
@@ -258,11 +256,11 @@ func (a *App) copyFiles(paths []string, total, max int64) ([]store.File, error) 
 func (a *App) fetchRef(f store.File) (store.File, error) {
 	parts := strings.SplitN(f.Ref, "/", 3)
 	if len(parts) != 3 {
-		return f, fmt.Errorf("bad attachment reference %q", f.Ref)
+		return f, permanent(fmt.Errorf("bad attachment reference %q", f.Ref))
 	}
 	n, err := strconv.Atoi(parts[2])
 	if err != nil {
-		return f, fmt.Errorf("bad attachment reference %q", f.Ref)
+		return f, permanent(fmt.Errorf("bad attachment reference %q", f.Ref))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -323,7 +321,7 @@ func (a *App) uploadChat(ctx context.Context, account, space string, files []sto
 	}
 	data, err := readFiles(files)
 	if err != nil {
-		return nil, err
+		return nil, permanent(err) // a file gone won't come back by waiting
 	}
 	var refs []json.RawMessage
 	for _, f := range data {

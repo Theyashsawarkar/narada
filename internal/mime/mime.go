@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Part mirrors Gmail's MessagePart.
@@ -246,6 +247,9 @@ type Draft struct {
 	InReplyTo  string
 	References string
 	Files      []File
+	// MessageID, when set, is the Message-ID header ("<…@…>"): narada
+	// sets its own, so a send can be found in Sent before it is retried
+	MessageID string
 }
 
 // File is an attachment to send.
@@ -278,10 +282,11 @@ func Build(d Draft) (string, error) {
 	h("To", strings.Join(d.To, ", "))
 	h("Cc", strings.Join(d.Cc, ", "))
 	h("Bcc", strings.Join(d.Bcc, ", "))
-	h("Subject", stdmime.QEncoding.Encode("utf-8", d.Subject))
+	h("Subject", EncodeHeader(d.Subject))
 	h("Date", time.Now().Format(time.RFC1123Z))
+	h("Message-ID", d.MessageID)
 	h("In-Reply-To", d.InReplyTo)
-	h("References", d.References)
+	h("References", strings.Join(strings.Fields(d.References), "\r\n "))
 	h("MIME-Version", "1.0")
 	plain := func() {
 		b.WriteString("Content-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n")
@@ -312,9 +317,16 @@ func Build(d Draft) (string, error) {
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		name := stdmime.QEncoding.Encode("utf-8", f.Name)
-		fmt.Fprintf(&b, "--%s\r\nContent-Type: %s; name=\"%s\"\r\nContent-Disposition: attachment; filename=\"%s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n",
-			boundary, ct, name, name)
+		ctype := stdmime.FormatMediaType(ct, map[string]string{"name": f.Name})
+		if ctype == "" { // a type Go can't format: plain, named in the disposition
+			ctype = "application/octet-stream"
+		}
+		disp := stdmime.FormatMediaType("attachment", map[string]string{"filename": f.Name})
+		if disp == "" {
+			disp = "attachment"
+		}
+		fmt.Fprintf(&b, "--%s\r\nContent-Type: %s\r\nContent-Disposition: %s\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+			boundary, ctype, disp)
 		writeB64(&b, f.Data)
 	}
 	b.WriteString("--" + boundary + "--\r\n")
@@ -415,4 +427,36 @@ func QuoteHTML(body, quoted string) string {
 	q := strings.ReplaceAll(html.EscapeString(strings.TrimRight(quoted, "\n")), "\n", "<br>\n")
 	return body + `<br><br><div class="gmail_quote"><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">` +
 		q + "</blockquote></div>"
+}
+
+// EncodeHeader encodes a header value for mail: as it is when it is plain
+// ASCII, else as UTF-8 "B" encoded words of at most 75 characters, folded
+// onto lines of their own (RFC 2047), so a long Hindi subject never makes
+// a line longer than mail allows.
+func EncodeHeader(v string) string {
+	ascii := true
+	for i := 0; i < len(v); i++ {
+		if v[i] >= 0x80 || v[i] < 0x20 && v[i] != '\t' {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return v
+	}
+	var words []string
+	var chunk []byte
+	for _, r := range v {
+		var buf [4]byte
+		n := utf8.EncodeRune(buf[:], r)
+		if len(chunk)+n > 45 { // 45 bytes: 60 base64 characters, 72 with the wrapping
+			words = append(words, stdmime.BEncoding.Encode("utf-8", string(chunk)))
+			chunk = chunk[:0]
+		}
+		chunk = append(chunk, buf[:n]...)
+	}
+	if len(chunk) > 0 {
+		words = append(words, stdmime.BEncoding.Encode("utf-8", string(chunk)))
+	}
+	return strings.Join(words, "\r\n ")
 }

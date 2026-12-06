@@ -20,7 +20,7 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
 
-const Version = "0.14.0"
+const Version = "0.15.0"
 
 type App struct {
 	Paths  config.Paths
@@ -30,6 +30,9 @@ type App struct {
 
 	mu      sync.Mutex
 	clients map[string]*google.Client
+	stamp   time.Time      // signInStamp's time when the clients were made
+	storedN sync.Map       // account -> *atomic.Int64: threads stored (stored())
+	bg      sync.WaitGroup // background work Close waits for (refetches)
 
 	// ChatAppMissing is set once Chat said the Cloud project has no Chat
 	// app: reading works, read state and sending don't.
@@ -75,6 +78,7 @@ func Open() (*App, error) {
 
 func (a *App) Close() error {
 	a.settle() // the daemon hears what this process queued
+	a.bg.Wait()
 	return a.Store.Close()
 }
 
@@ -86,6 +90,12 @@ func (a *App) Client(account string) (*google.Client, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// a sign-in or sign-out in another narada (auth add, auth remove)
+	// makes the clients here stale: their tokens are the old ones
+	if st, err := os.Stat(a.signInStamp()); err == nil && st.ModTime().After(a.stamp) {
+		a.clients = map[string]*google.Client{}
+		a.stamp = st.ModTime()
+	}
 	if c, ok := a.clients[account]; ok {
 		return c, nil
 	}
@@ -98,8 +108,48 @@ func (a *App) Client(account string) (*google.Client, error) {
 		return nil, err
 	}
 	c := google.NewClient(h)
+	c.ShareQuota(filepath.Join(a.Paths.State, "gmail-pace-"+account))
 	a.clients[account] = c
 	return c, nil
+}
+
+// GmailRest is until when Gmail rests for an account (after a rate
+// limit), from the file every narada shares; zero when it doesn't.
+func (a *App) GmailRest(account string) time.Time {
+	return google.ReadPace(filepath.Join(a.Paths.State, "gmail-pace-"+account))
+}
+
+// signInStamp is touched whenever an account signs in or out, so every
+// narada drops the clients it made with the old token.
+func (a *App) signInStamp() string { return filepath.Join(a.Paths.State, "signin.stamp") }
+
+// SignInStampTime is when an account last signed in or out (zero: never).
+func (a *App) SignInStampTime() time.Time {
+	if st, err := os.Stat(a.signInStamp()); err == nil {
+		return st.ModTime()
+	}
+	return time.Time{}
+}
+
+// SignedInOrOut tells every narada an account's token changed.
+func (a *App) SignedInOrOut(account string) {
+	_ = os.WriteFile(a.signInStamp(), []byte(account+"\n"), 0o600)
+	now := time.Now()
+	_ = os.Chtimes(a.signInStamp(), now, now)
+	a.ForgetClient(account)
+	// what waited for this sign-in goes now, and the old "signed out"
+	// no longer stands
+	a.Store.WakeAfterSignIn(account, google.SignedOut)
+	_ = a.Store.SetError(account, "")
+	_ = a.Store.SetChatError(account, "")
+}
+
+// ForgetClient drops the cached client for an account: the next call
+// signs in again from the stored token.
+func (a *App) ForgetClient(account string) {
+	a.mu.Lock()
+	delete(a.clients, account)
+	a.mu.Unlock()
 }
 
 // Accounts returns the names of the signed-in accounts.

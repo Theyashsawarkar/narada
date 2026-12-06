@@ -343,6 +343,11 @@ var otherKeys = []keymap.Binding{
 	{Seq: "J / K", Desc: "Scroll the details of the agent's message", Where: "approve"},
 	{Seq: "n", Desc: "Cancel the agent's message (decline; nothing is sent)", Where: "approve"},
 	{Seq: "q", Desc: "Leave the agent's message waiting and go back", Where: "approve"},
+	// mail waiting for Gmail (:queue)
+	{Seq: "j / k", Desc: "Pick the next or previous change waiting for Gmail", Where: "queue"},
+	{Seq: "R", Desc: "Send the picked mail change to Gmail now (a refused one: try again)", Where: "queue"},
+	{Seq: "x", Desc: "Cancel the picked mail change (y confirms; put back as it was)", Where: "queue"},
+	{Seq: "q", Desc: "Close the list of mail waiting for Gmail", Where: "queue"},
 	// first start
 	{Seq: "Tab", Desc: "Switch to the next path completion (Enter on a folder opens it)", Where: "setup", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Enter", Desc: "Save the OAuth client file at this path, or start the Google sign-in", Where: "setup", Modes: []vmode.Mode{vmode.Insert}},
@@ -372,6 +377,7 @@ var narKeys = keymap.New("narada", normalKeys, otherKeys).
 	Where("search", "Searching (/)").
 	Where("review", "Reviewing what you wrote").
 	Where("approve", "An agent's message waiting").
+	Where("queue", "Mail waiting for Gmail (:queue)").
 	Where("setup", "First start")
 
 // where is the view the engine is told: the place you're in.

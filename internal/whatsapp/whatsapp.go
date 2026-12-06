@@ -838,7 +838,9 @@ func (cl *Client) convert(ctx context.Context, e *events.Message) (Message, bool
 }
 
 // reMention is a phone number tagged in a message: "@919820147460".
-var reMention = regexp.MustCompile(`(?:^|[^\w@])@(\d{7,15})\b`)
+// It starts the text or follows a space, bracket or quote, so an address
+// or a link (ops@…, example.com/@…) isn't one.
+var reMention = regexp.MustCompile(`(?:^|[\s(\[{"'“‘«])@(\d{7,15})\b`)
 
 // outgoing is the message Send sends: plain text, or (to tag people or
 // quote a message) an extended text whose context names them, so an
@@ -867,21 +869,50 @@ func outgoing(chat, text string, quote *Message) *waE2E.Message {
 	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ci}}
 }
 
-// mentions writes "@Priya" for the "@1234…" WhatsApp puts in the text
-// (a hidden id, or a phone number) where it knows the name.
+// mentions turns the "@1234…" WhatsApp puts in the text for each person
+// tagged (a hidden id or a phone number) into their phone number, which the
+// screen shows by name, whatever they're called by then. A hidden id whose
+// number isn't known yet stays; HiddenTags/PhonesOf fix it once it is. A tag
+// of you is always your own number, so "you were tagged" can be found.
 func (cl *Client) mentions(ctx context.Context, text string, jids []string) string {
 	for _, s := range jids {
 		j, err := types.ParseJID(s)
-		if err != nil || !strings.Contains(text, "@"+j.User) {
+		if err != nil || j.User == "" || !strings.Contains(text, "@"+j.User) {
 			continue
 		}
-		if name := cl.name(ctx, j); name != "" {
-			text = strings.ReplaceAll(text, "@"+j.User, "@"+name)
-		} else if pn := mustJID(cl.chatJID(ctx, j)); pn.User != "" {
-			text = strings.ReplaceAll(text, "@"+j.User, "@"+pn.User) // their number: a name found later shows then
+		pn := ""
+		if id := cl.c.Store.ID; id != nil && (j.User == id.User || cl.c.Store.LID.User == j.User) {
+			pn = id.User
+		} else if p := mustJID(cl.chatJID(ctx, j)); p.Server == types.DefaultUserServer {
+			pn = p.User
+		}
+		if pn != "" && pn != j.User {
+			text = replaceTag(text, j.User, pn)
 		}
 	}
 	return text
+}
+
+// replaceTag swaps the tag "@from" for "@to", only where it is a whole tag
+// (as reMention finds them).
+func replaceTag(text, from, to string) string {
+	re := regexp.MustCompile(`(^|[\s(\[{"'“‘«])@` + regexp.QuoteMeta(from) + `\b`)
+	return re.ReplaceAllString(text, "${1}@"+to)
+}
+
+// PhonesOf is the phone number behind each hidden id (its digits) that
+// WhatsApp has told this device; ids it hasn't are left out.
+func (cl *Client) PhonesOf(ctx context.Context, hidden []string) map[string]string {
+	out := map[string]string{}
+	for _, h := range hidden {
+		j := types.JID{User: h, Server: types.HiddenUserServer}
+		if id := cl.c.Store.ID; id != nil && cl.c.Store.LID.User == h {
+			out[h] = id.User
+		} else if p := mustJID(cl.chatJID(ctx, j)); p.Server == types.DefaultUserServer {
+			out[h] = p.User
+		}
+	}
+	return out
 }
 
 // name is what you call someone: your contact name, else theirs.

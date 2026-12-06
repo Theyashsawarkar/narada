@@ -202,6 +202,10 @@ func (m Model) outboxStatus(it store.OutboxItem) (string, string) {
 	s := m.styles
 	switch it.Status {
 	case store.StatusQueued:
+		if it.Error != "" {
+			// a passing failure: it goes again by itself
+			return "◷ not sent yet · again " + time.UnixMilli(it.SendAt).Format("15:04"), s.c.Yellow
+		}
 		if it.Out.ScheduledFor > 0 {
 			return "⏰ " + app.SendTime(time.UnixMilli(it.Out.ScheduledFor), time.Now()), s.c.Blue
 		}
@@ -504,6 +508,9 @@ func (m *Model) listView(w, h int) string {
 				if it.Status == store.StatusQueued && it.Out.ScheduledFor > 0 {
 					hint = "Space e t moves · ⏎ edits · u cancels"
 				}
+				if it.Status == store.StatusQueued && it.Error != "" {
+					hint = "R tries now · u cancels"
+				}
 				lines = []string{row(s.text.Render(to), fg(col).Render(status), cw), s.text.Render(t.Subject),
 					ansi.Truncate(fg(col).Render(hint)+s.muted.Render("  "+oneLine(it.Out.Body)), cw, "…")}
 				out = m.addRow(out, i, lines, cw, border, sel, false)
@@ -582,6 +589,9 @@ func (m *Model) listView(w, h int) string {
 				title = s.accent2.Render("✓ ") + title
 			}
 			last := oneLine(sp.LastText)
+			if sp.Account == store.WhatsAppAccount {
+				last = oneLine(m.waTagged(sp.LastText))
+			}
 			if sp.LastSender != "" {
 				last = strings.SplitN(sp.LastSender, " ", 2)[0] + ": " + last
 			}
@@ -682,7 +692,9 @@ func (m *Model) buildPreview(w int) {
 	} else if it, ok := m.curOutbox(); ok {
 		note := map[string]string{store.StatusQueued: "in its undo window · u cancels", store.StatusSending: "sending now",
 			store.StatusApproval: "an agent's mail waiting for your approval (Space x x)", store.StatusFailed: "failed: " + it.Error + " · R sends it again"}[it.Status]
-		if it.Status == store.StatusQueued && it.Out.ScheduledFor > 0 {
+		if it.Status == store.StatusQueued && it.Error != "" {
+			note = "not sent yet: " + it.Error + " · R tries now · u cancels"
+		} else if it.Status == store.StatusQueued && it.Out.ScheduledFor > 0 {
 			note = "⏰ scheduled for " + time.UnixMilli(it.Out.ScheduledFor).Format("Monday 02 January, 15:04") + " · Space e t moves it · enter edits · u cancels"
 		}
 		m.preview = strings.Split(m.outgoingView(it.Kind, it.Out, note, w), "\n")

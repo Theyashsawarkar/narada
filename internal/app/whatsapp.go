@@ -325,6 +325,7 @@ func (a *App) onWhatsApp(ctx context.Context, e whatsapp.Event) {
 				_ = a.Store.RenameSpace(acc, jid, name)
 			}
 		}
+		a.repairTags(ctx)
 	case len(e.Chats) > 0:
 		for _, ch := range e.Chats {
 			_ = a.Store.PutSpace(store.Space{Account: acc, Name: ch.JID, DisplayName: a.waChatName(ch.JID, ch.Name), Type: waType(ch.JID),
@@ -525,8 +526,8 @@ func (a *App) waPerson(chat, jid, pushName string) string {
 // markWhatsAppRead queues read receipts for a chat's unread messages. Only
 // the process holding the connection can send them (usually the daemon), so
 // they wait in the store for it; if that's this process, they go now.
-func (a *App) markWhatsAppRead(ctx context.Context, space string) error {
-	if err := a.queueWhatsAppReads(space); err != nil {
+func (a *App) markWhatsAppRead(ctx context.Context, space string, upto int64) error {
+	if err := a.queueWhatsAppReads(space, upto); err != nil {
 		return err
 	}
 	if c := a.whatsApp(); c != nil {
@@ -550,7 +551,9 @@ func isStatusSpace(space string) bool {
 	return space == whatsapp.StatusChat || strings.HasPrefix(space, whatsapp.StatusChat+"|") || strings.HasPrefix(space, whatsapp.StatusChat+"/")
 }
 
-func (a *App) queueWhatsAppReads(space string) error {
+// queueWhatsAppReads: receipts for the unread messages up to upto (Unix
+// ms; 0: all of them).
+func (a *App) queueWhatsAppReads(space string, upto int64) error {
 	if isStatusSpace(space) {
 		return nil // statuses are looked at quietly: no "seen" on the wire
 	}
@@ -560,6 +563,9 @@ func (a *App) queueWhatsAppReads(space string) error {
 	}
 	reads := make([]store.WhatsAppRead, 0, len(unread))
 	for _, m := range unread {
+		if upto > 0 && m.Created > upto {
+			continue // came after what was seen
+		}
 		_, id, _ := strings.Cut(strings.TrimPrefix(m.Name, space), "/")
 		reads = append(reads, store.WhatsAppRead{Space: space, Msg: id, Sender: m.Sender})
 	}
@@ -574,6 +580,27 @@ func (a *App) WhatsAppPeople(space string) []store.WhatsAppPerson {
 	}
 	wa, _ := a.Store.WhatsApp()
 	return slices.DeleteFunc(people, func(p store.WhatsAppPerson) bool { return p.JID == wa.ChatUser })
+}
+
+// tagPhones is a connection that can say whose phone number a hidden id is.
+type tagPhones interface {
+	PhonesOf(ctx context.Context, hidden []string) map[string]string
+}
+
+// repairTags gives tags that came as WhatsApp's hidden ids (before it said
+// whose they were) their phone numbers, so they show by name.
+func (a *App) repairTags(ctx context.Context) {
+	c, ok := a.whatsApp().(tagPhones)
+	if !ok {
+		return
+	}
+	hidden, err := a.Store.HiddenTags(2000)
+	if err != nil || len(hidden) == 0 {
+		return
+	}
+	if to := c.PhonesOf(ctx, hidden); len(to) > 0 {
+		_, _ = a.Store.RenameTags(to)
+	}
 }
 
 // showWhatsAppReactions puts a message's reactions on it, as chats show them.
@@ -741,7 +768,7 @@ func (a *App) deliverWhatsApp(ctx context.Context, it store.OutboxItem) (string,
 		// the copy shown since you pressed Enter becomes this one, in place
 		_ = a.Store.ReplacePending(it.ID, store.ChatMessage{Account: store.WhatsAppAccount, Name: name, Space: out.Space, Sender: wa.ChatUser,
 			SenderName: "You", Text: text, Created: now, Quoted: out.Quote, Files: files, Ticks: whatsapp.TickSent})
-		_ = a.queueWhatsAppReads(out.Space) // answering a chat reads it, as on the phone
+		_ = a.queueWhatsAppReads(out.Space, 0) // answering a chat reads it, as on the phone
 		_ = a.Store.SetSpaceRead(store.WhatsAppAccount, out.Space, time.Now().UnixMilli())
 	}
 	if sp, err := a.Store.Space(store.WhatsAppAccount, out.Space); err == nil {

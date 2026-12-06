@@ -253,6 +253,9 @@ func (s setup) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			defer cancel()
 			_, err := a.SyncMail(ctx, name)
 			a.Progress = nil
+			if errors.Is(err, app.ErrBusy) {
+				err = nil // the background sync has it
+			}
 			if err != nil {
 				return firstSyncMsg{err}
 			}

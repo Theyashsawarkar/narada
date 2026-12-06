@@ -231,7 +231,7 @@ func (m *Model) findLocal(seq int) tea.Cmd {
 		return nil
 	}
 	a, q, scope, sec, space := m.a, f.query(), f.scope, f.section, f.space
-	accs := m.accountFilter()
+	accs, wa := m.accountFilter(), m.wa
 	mm := *m
 	return func() tea.Msg {
 		words := plainWords(q)
@@ -264,10 +264,14 @@ func (m *Model) findLocal(seq int) tea.Cmd {
 		case scopeSpace:
 			chat, _ = a.Store.SearchChat(nil, words, 80, space.Name)
 		default:
-			chat, _ = a.Store.SearchChat(accs, words, 80, "")
+			chatAccs := accs
+			if wa { // the WhatsApp tab: its chats
+				chatAccs = []string{store.WhatsAppAccount}
+			}
+			chat, _ = a.Store.SearchChat(chatAccs, words, 80, "")
 			// conversations by name, and people to talk to
 			lw := strings.ToLower(words)
-			sps, _ := a.Store.Spaces(accs, nil)
+			sps, _ := a.Store.Spaces(chatAccs, nil)
 			for _, sp := range sps {
 				if len(convos) < 6 && strings.Contains(strings.ToLower(cli.SpaceTitle(sp)), lw) {
 					convos = append(convos, sp)
@@ -437,7 +441,7 @@ func (m *Model) wantPreview() tea.Cmd {
 					name = "You"
 				}
 				out = append(out, s.muted.Render("│ ")+s.bold.Render(name)+s.muted.Render(" "+cli.When(c.Created)))
-				for _, l := range wrap(mime.Clean(c.Text), w-3) {
+				for _, l := range wrap(mime.Clean(m.chatText(c)), w-3) {
 					out = append(out, s.muted.Render("│ ")+s.sub.Render(l))
 				}
 			}
@@ -493,7 +497,7 @@ func (m Model) chatContext(hit store.ChatHit, w int, words []string) []string {
 			bar, textS = s.accent.Bold(true).Render("┃"), s.text
 		}
 		out = append(out, bar+" "+s.bold.Render(name)+s.muted.Render(" "+time.UnixMilli(c.Created).Format("15:04")))
-		for _, l := range wrap(mime.Clean(c.Text), w-3) {
+		for _, l := range wrap(mime.Clean(m.chatText(c)), w-3) {
 			out = append(out, bar+" "+highlight(l, words, textS, s.accent.Bold(true)))
 		}
 	}
@@ -824,7 +828,7 @@ func (m Model) findList(w int, q string) []string {
 			}
 			l1 += s.muted.Render(" in ") + s.sub.Render(ansi.Truncate(where, w/3, "…"))
 		}
-		l2 := "  " + m.indent() + hl(oneLine(c.Text), s.text)
+		l2 := "  " + m.indent() + hl(oneLine(m.chatText(c.ChatMessage)), s.text)
 		if sel {
 			l1 += "\x00sel"
 			l2 = s.accent.Bold(true).Render("▌") + l2[1:]

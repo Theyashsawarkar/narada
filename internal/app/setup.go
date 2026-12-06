@@ -55,8 +55,15 @@ func (a *App) SignIn(ctx context.Context, name, email string, chat bool, say fun
 			return err
 		}
 	}
-	a.mu.Lock()
-	delete(a.clients, name)
-	a.mu.Unlock()
-	return a.Store.AddAccount(store.Account{Name: name, Email: email, Chat: chat})
+	a.SignedInOrOut(name)
+	if err := a.Store.AddAccount(store.Account{Name: name, Email: email, Chat: chat}); err != nil {
+		return err
+	}
+	// the address it signed in as (the one typed may be empty or another)
+	if c, err := a.Client(name); err == nil {
+		if got, _, err := c.Profile(ctx); err == nil && got != "" {
+			_ = a.Store.AddAccount(store.Account{Name: name, Email: got, Chat: chat})
+		}
+	}
+	return nil
 }

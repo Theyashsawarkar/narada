@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -61,6 +63,9 @@ func auth(a *app.App, args []string) error {
 			return usageError("%q is WhatsApp's: narada whatsapp link links WhatsApp", name)
 		}
 		chat := !*noChat
+		if old, err := a.Store.Account(name); err == nil && !flagSet(fs, "no-chat") {
+			chat = old.Chat // signing in again keeps mail-only mail-only
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		err = a.SignIn(ctx, name, *email, chat, func(url string) {
@@ -69,11 +74,29 @@ func auth(a *app.App, args []string) error {
 		if err != nil {
 			return err
 		}
+		if a.DaemonRunning() {
+			// the background sync goes on with it at once (it saw the
+			// sign-in): nothing to wait for here
+			acc, _ := a.Store.Account(name)
+			a.Settle()
+			fmt.Printf("Signed in as %s. The background sync takes it from here; open it with `narada`.\n", firstNonEmpty(acc.Email, name))
+			return nil
+		}
 		fmt.Printf("Signed in as %q. First sync (last %d days)...\n", name, a.Config.InitialDays)
 		sctx, scancel := ctxSignal()
 		defer scancel()
-		if _, err := a.SyncMail(sctx, name); err != nil {
+		// the newest mail now; what is left comes with the next syncs
+		mctx, mcancel := context.WithTimeout(sctx, 2*time.Minute)
+		_, err = a.SyncMail(mctx, name)
+		mcancel()
+		if errors.Is(err, app.ErrBusy) {
+			err = nil // the background sync has it
+		}
+		if err != nil && !google.IsTransient(err) {
 			return fmt.Errorf("signed in, but the first sync failed: %w", err)
+		}
+		if n := a.Store.PendingCount(name); n > 0 {
+			fmt.Printf("The newest mail is in; %d more threads come with the next syncs (narada service install keeps them coming).\n", n)
 		}
 		if chat {
 			if _, err := a.SyncChat(sctx, name); err != nil {
@@ -97,8 +120,8 @@ func auth(a *app.App, args []string) error {
 				chat = "mail"
 			}
 			synced := "never synced"
-			if x.MailSynced > 0 {
-				synced = "synced " + When(x.MailSynced)
+			if x.LastSynced() > 0 {
+				synced = "synced " + When(x.LastSynced())
 			}
 			fmt.Printf("%-10s %-32s %-9s %s\n", x.Name, x.Email, chat, synced)
 		}
@@ -114,6 +137,7 @@ func auth(a *app.App, args []string) error {
 		if err := a.Store.RemoveAccount(args[1]); err != nil {
 			return err
 		}
+		a.SignedInOrOut(args[1])
 		fmt.Printf("Removed %s and its local copy. (Revoke access at https://myaccount.google.com/permissions too.)\n", args[1])
 		return nil
 	}
@@ -170,35 +194,77 @@ func daemon(a *app.App, args []string) error {
 	// on the way out: the drain first, then what it needed
 	defer func() { cancel(); <-served; endLife() }()
 	type backoff struct {
-		next  time.Time
-		delay time.Duration
+		next    time.Time
+		delay   time.Duration
+		running bool
 	}
+	var stepMu sync.Mutex // guards the backoffs: each sync runs on its own goroutine
+	stepped := make(chan struct{}, 1)
+	var syncs sync.WaitGroup
+	defer syncs.Wait()
 	mailNext, chatNext := map[string]*backoff{}, map[string]*backoff{}
+	// step starts a sync when it is due and none of its kind runs for the
+	// account: mail and chat go side by side, so a long mail catch-up
+	// never holds up chat
 	step := func(m map[string]*backoff, acc string, every time.Duration, f func(context.Context, string) ([]app.News, error)) {
+		stepMu.Lock()
 		b := m[acc]
 		if b == nil {
 			b = &backoff{}
 			m[acc] = b
 		}
-		if time.Now().Before(b.next) {
+		if b.running || time.Now().Before(b.next) {
+			stepMu.Unlock()
 			return
 		}
-		sctx, scancel := context.WithTimeout(ctx, 5*time.Minute)
-		news, err := f(sctx, acc)
-		scancel()
-		if err != nil {
-			b.delay = min(max(b.delay*2, every), 15*time.Minute)
-			b.next = time.Now().Add(b.delay)
-			log.Printf("%s: %v (retry in %s)", acc, err, b.delay)
-		} else {
-			b.delay = 0
-			b.next = time.Now().Add(every)
-		}
-		if a.Config.Notify {
-			for _, n := range news {
-				app.Notify(n.Title, n.Body)
+		b.running = true
+		stepMu.Unlock()
+		syncs.Add(1)
+		go func() {
+			defer syncs.Done()
+			signedAt := a.SignInStampTime()
+			sctx, scancel := context.WithTimeout(ctx, 5*time.Minute)
+			news, err := f(sctx, acc)
+			scancel()
+			if err != nil && google.IsAuthExpired(err) && a.SignInStampTime().After(signedAt) {
+				err = nil // signed in again meanwhile: go again now, no backoff
 			}
-		}
+			if errors.Is(err, app.ErrBusy) {
+				err = nil // another narada (the screen) is syncing it right now: a normal turn
+			}
+			stepMu.Lock()
+			b.running = false
+			switch {
+			case err != nil && ctx.Err() != nil:
+				// stopping: nothing to report
+			case err != nil:
+				limit := 15 * time.Minute
+				if google.IsTransient(err) {
+					limit = 2 * time.Minute // the network or Google comes back soon: look again soon
+				}
+				b.delay = min(max(b.delay*2, every), limit)
+				b.next = time.Now().Add(b.delay)
+				if c, cerr := a.Client(acc); cerr == nil && google.IsRateLimit(err) {
+					if _, until := c.Throttled(); until.After(b.next) {
+						b.next = until
+					}
+				}
+				log.Printf("%s: %v (retry in %s)", acc, err, time.Until(b.next).Round(time.Second))
+			default:
+				b.delay = 0
+				b.next = time.Now().Add(every)
+			}
+			stepMu.Unlock()
+			if a.Config.Notify {
+				for _, n := range news {
+					app.Notify(n.Title, n.Body)
+				}
+			}
+			select {
+			case stepped <- struct{}{}:
+			default:
+			}
+		}()
 	}
 	// sends go out on their own clock (a slow sync never delays a
 	// scheduled message or the end of an undo window), woken by whatever
@@ -220,7 +286,20 @@ func daemon(a *app.App, args []string) error {
 	defer wake.Stop()
 	<-wake.C
 	var waNext time.Time
+	stamp := a.SignInStampTime()
 	for {
+		if t := a.SignInStampTime(); t.After(stamp) {
+			// someone signed in again: sync at once, not after a backoff
+			stamp = t
+			stepMu.Lock()
+			for _, b := range mailNext {
+				b.next, b.delay = time.Time{}, 0
+			}
+			for _, b := range chatNext {
+				b.next, b.delay = time.Time{}, 0
+			}
+			stepMu.Unlock()
+		}
 		// WhatsApp is a connection, not a sync: go online when linked
 		// (and take it over when the screen that held it quits)
 		if !time.Now().Before(waNext) {
@@ -237,11 +316,13 @@ func daemon(a *app.App, args []string) error {
 		for _, acc := range a.AccountNames() {
 			step(mailNext, acc, a.Config.MailInterval.Duration, a.SyncMail)
 			step(chatNext, acc, a.Config.ChatInterval.Duration, a.SyncChat)
+			stepMu.Lock()
 			for _, b := range []*backoff{mailNext[acc], chatNext[acc]} {
-				if b != nil && b.next.Before(next) {
+				if b != nil && !b.running && b.next.Before(next) {
 					next = b.next
 				}
 			}
+			stepMu.Unlock()
 		}
 		wake.Reset(max(time.Until(next), 100*time.Millisecond))
 		select {
@@ -249,6 +330,13 @@ func daemon(a *app.App, args []string) error {
 			log.Print("stopping")
 			return nil
 		case <-wake.C:
+		case <-stepped: // a sync ended: work out the next one
+			if !wake.Stop() {
+				select {
+				case <-wake.C:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -426,6 +514,9 @@ func doctor(a *app.App, args []string) error {
 	} else {
 		okf("config: defaults (narada config > %s to change them)", a.Paths.ConfigFile())
 	}
+	for _, w := range a.Config.Warnings {
+		warn("config: %s", w)
+	}
 	if google.FakeURL() != "" {
 		warn("NARADA_GOOGLE_URL is set: talking to a fake Google at %s", google.FakeURL())
 	} else if _, err := google.LoadClient(a.Paths.ClientFile(), nil); err != nil {
@@ -453,21 +544,55 @@ func doctor(a *app.App, args []string) error {
 		case where == "file":
 			warn("%s: token in a private file, not the keyring", x.Name)
 		}
-		if x.LastError != "" {
-			fail("%s: last sync failed: %s", x.Name, x.LastError)
-		} else if x.MailSynced == 0 {
+		if x.LastSynced() == 0 {
 			warn("%s: never synced (narada sync)", x.Name)
 		} else {
-			age := time.Since(time.UnixMilli(x.MailSynced)).Round(time.Second)
+			age := time.Since(time.UnixMilli(x.LastSynced())).Round(time.Second)
 			if age > 10*time.Minute {
 				warn("%s (%s): last synced %s ago; is the background sync running?", x.Name, x.Email, age)
 			} else {
 				okf("%s (%s): synced %s ago", x.Name, x.Email, age)
 			}
 		}
+		if x.LastError != "" {
+			fail("%s: last sync failed: %s", x.Name, x.LastError)
+		}
+		if x.MailWait != "" {
+			warn("%s: %s; it goes on by itself", x.Name, x.MailWait)
+		}
+		if x.ChatError != "" {
+			fail("%s: last chat sync failed: %s", x.Name, x.ChatError)
+		}
+		if n := a.Store.SetAside(x.Name); n > 0 {
+			warn("%s: %s set aside after failing to download (narada mail queue refetch)", x.Name, plural(n, "thread", "threads"))
+		}
+		if n := a.Store.PendingCount(x.Name); n > 0 {
+			warn("%s: catching up, %s still to download (they come by themselves)", x.Name, plural(n, "thread", "threads"))
+		}
+		if q, r := a.Store.MailActionCounts(x.Name); r > 0 {
+			fail("%s: Gmail refused %s (narada mail queue)", x.Name, plural(r, "change", "changes"))
+		} else if q > 0 {
+			warn("%s: changes to %s on their way to Gmail (narada mail queue)", x.Name, plural(q, "thread", "threads"))
+		}
+	}
+	if n := a.Store.RetryingSends(); n > 0 {
+		warn("%s going again by themselves after a passing failure (narada outbox)", plural(n, "send", "sends"))
+	}
+	if n := a.Store.SendsWaitingForSignIn(); n > 0 {
+		fail("%s waiting for you to sign in again (narada auth add)", plural(n, "send", "sends"))
+	}
+	if n := a.Store.SendsStuck(); n > 0 {
+		warn("%s left mid-send by a narada that stopped: checked and sent again by itself", plural(n, "send", "sends"))
 	}
 	fmt.Println("Integrations")
-	if look("systemctl") {
+	if os.Getenv("NARADA_HOME") != "" {
+		// a home of its own (a test, the demo): its daemon, not the system's
+		if a.DaemonRunning() {
+			okf("background sync: running for this NARADA_HOME")
+		} else {
+			warn("background sync: not running for this NARADA_HOME (narada daemon)")
+		}
+	} else if look("systemctl") {
 		out, _ := exec.Command("systemctl", "--user", "is-active", "narada.service").Output()
 		if strings.TrimSpace(string(out)) == "active" {
 			okf("background sync: running (narada.service)")
@@ -481,7 +606,9 @@ func doctor(a *app.App, args []string) error {
 			warn("agents' socket: not set up (narada service install adds narada-mcp.socket)")
 		}
 	}
-	if look("pranali") {
+	if look("pranali") && !a.DaemonRunning() {
+		warn("pranali: on PATH, but no daemon answers: agents' narada mcp serves the tools itself")
+	} else if look("pranali") {
 		okf("pranali: agents pipe to the daemon")
 	} else {
 		warn("no pranali on PATH: each agent's narada mcp runs a whole narada (about 30 MB)")
@@ -514,7 +641,18 @@ func doctor(a *app.App, args []string) error {
 		warn("%d send(s) waiting for your approval: narada approve", len(items))
 	}
 	if bad > 0 {
-		return exitError{1, fmt.Sprintf("%d problem(s)", bad)}
+		return exitError{1, plural(bad, "problem", "problems")}
 	}
 	return nil
+}
+
+// flagSet says whether a flag was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
 }

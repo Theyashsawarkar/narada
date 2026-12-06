@@ -20,17 +20,17 @@ import (
 )
 
 // Mail actions change the local copy first (the screen reacts at once),
-// then Google. If Google fails, the next sync puts the truth back.
+// then Gmail, through the queue (mailqueue.go): a change Gmail can't take
+// now is kept and goes by itself (IsQueued), never lost.
 
 func (a *App) Modify(ctx context.Context, account, thread string, add, remove []string) error {
-	if err := a.Store.SetThreadLabels(account, thread, add, remove); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	c, err := a.Client(account)
-	if err != nil {
-		return err
-	}
-	return c.ModifyThread(ctx, thread, add, remove)
+	return a.ChangeMail(ctx, account, store.OpModify, []string{thread}, add, remove)
+}
+
+// ModifyMany changes labels on many threads as one change (sent in
+// batches).
+func (a *App) ModifyMany(ctx context.Context, account string, threads, add, remove []string) error {
+	return a.ChangeMail(ctx, account, store.OpModify, threads, add, remove)
 }
 
 func (a *App) Archive(ctx context.Context, account, thread string) error {
@@ -39,6 +39,17 @@ func (a *App) Archive(ctx context.Context, account, thread string) error {
 
 func (a *App) Unarchive(ctx context.Context, account, thread string) error {
 	return a.Modify(ctx, account, thread, []string{"INBOX"}, nil)
+}
+
+// MarkShownRead marks read the messages of a thread that were shown (on
+// the screen, to an agent, printed): those, by id, so a reply that reached
+// Gmail but isn't here yet stays unread there.
+func (a *App) MarkShownRead(ctx context.Context, account, thread string, shown []store.Message) error {
+	ids := make([]string, 0, len(shown))
+	for _, m := range shown {
+		ids = append(ids, m.ID)
+	}
+	return a.MarkRead(WithMessages(ctx, ids), account, thread, true)
 }
 
 func (a *App) MarkRead(ctx context.Context, account, thread string, read bool) error {
@@ -56,33 +67,62 @@ func (a *App) Star(ctx context.Context, account, thread string, on bool) error {
 }
 
 func (a *App) Trash(ctx context.Context, account, thread string) error {
-	_ = a.Store.SetThreadLabels(account, thread, []string{"TRASH"}, []string{"INBOX"})
-	c, err := a.Client(account)
-	if err != nil {
-		return err
-	}
-	return c.TrashThread(ctx, thread)
+	return a.ChangeMail(ctx, account, store.OpTrash, []string{thread}, nil, nil)
 }
 
 func (a *App) Untrash(ctx context.Context, account, thread string) error {
-	_ = a.Store.SetThreadLabels(account, thread, []string{"INBOX"}, []string{"TRASH"})
-	c, err := a.Client(account)
-	if err != nil {
-		return err
+	return a.ChangeMail(ctx, account, store.OpUntrash, []string{thread}, nil, nil)
+}
+
+// MailVerb is what a bulk mail key does: archive, unarchive, trash,
+// untrash, read, unread, star, unstar.
+func (a *App) MailVerb(ctx context.Context, account, verb string, threads []string) error {
+	switch verb {
+	case "archive":
+		return a.ModifyMany(ctx, account, threads, nil, []string{"INBOX"})
+	case "unarchive":
+		return a.ModifyMany(ctx, account, threads, []string{"INBOX"}, nil)
+	case "read":
+		return a.ModifyMany(ctx, account, threads, nil, []string{"UNREAD"})
+	case "unread":
+		return a.ModifyMany(ctx, account, threads, []string{"UNREAD"}, nil)
+	case "star":
+		return a.ModifyMany(ctx, account, threads, []string{"STARRED"}, nil)
+	case "unstar":
+		return a.ModifyMany(ctx, account, threads, nil, []string{"STARRED"})
+	case "trash":
+		return a.ChangeMail(ctx, account, store.OpTrash, threads, nil, nil)
+	case "untrash":
+		return a.ChangeMail(ctx, account, store.OpUntrash, threads, nil, nil)
 	}
-	return c.UntrashThread(ctx, thread)
+	return fmt.Errorf("unknown mail action %q", verb)
 }
 
 // MarkSpaceRead marks a chat space read up to now, here and in Chat.
 func (a *App) MarkSpaceRead(ctx context.Context, account, space string) error {
+	return a.MarkSpaceReadUpTo(ctx, account, space, 0)
+}
+
+// MarkSpaceReadUpTo marks a chat read up to the message sent at upto (Unix
+// ms): what the screen showed, so one that came in after it stays unread
+// (and, on WhatsApp, gets no blue ticks). 0: everything here.
+func (a *App) MarkSpaceReadUpTo(ctx context.Context, account, space string, upto int64) error {
 	t := time.Now()
+	// read up to the newest message here, even one stamped a little ahead
+	// of this machine's clock (Google's clock and ours differ a little)
+	if last := a.Store.LastOtherMessage(account, space); last > t.UnixMilli() {
+		t = time.UnixMilli(last)
+	}
+	if upto > 0 {
+		t = time.UnixMilli(upto)
+	}
 	if account == store.WhatsAppAccount && isStatusSpace(space) {
 		// seen here only: a status's sender is never told you viewed it
 		_ = a.Store.SetSpaceRead(account, whatsapp.StatusChat, t.UnixMilli())
 		return nil
 	}
 	if account == store.WhatsAppAccount {
-		err := a.markWhatsAppRead(ctx, space)
+		err := a.markWhatsAppRead(ctx, space, upto)
 		_ = a.Store.SetSpaceRead(account, space, t.UnixMilli())
 		return err
 	}
@@ -464,11 +504,26 @@ func (a *App) LoadOlderChat(ctx context.Context, account, space string, before i
 
 // Retry sends a failed message again (straight away).
 func (a *App) Retry(id int64) error {
+	// one waiting to go again after a passing failure: now
+	if it, err := a.Store.OutboxItem(id); err == nil && it.Status == store.StatusQueued && (it.Error != "" || a.Store.OutboxAttempts(id) > 0) {
+		if ok, err := a.Store.Reschedule(id, it.Out, time.Now().UnixMilli()); err != nil || !ok {
+			return fmt.Errorf("#%d is on its way already", id)
+		}
+		return nil
+	}
 	ok, err := a.Store.Transition(id, store.StatusFailed, store.StatusQueued, time.Now().UnixMilli())
 	if err == nil && !ok {
 		err = fmt.Errorf("#%d hasn't failed", id)
 	}
 	if err == nil {
+		// a fresh count of tries; a mail tried before still checks Sent
+		// first (its Message-ID), so it never goes twice. One with no
+		// Message-ID can't be checked: retrying it is the user saying they
+		// checked Sent themselves
+		_ = a.Store.ResetOutboxAttempts(id)
+		if it, err := a.Store.OutboxItem(id); err == nil && it.Out.MessageID == "" {
+			_ = a.Store.ClearMaybeSent(id)
+		}
 		if it, gerr := a.Store.OutboxItem(id); gerr == nil {
 			_ = a.Store.SetTicks(it.Account, store.PendingName(id), store.TickPending)
 		}
@@ -627,7 +682,13 @@ func (a *App) LoadOlder(ctx context.Context, account string, sec config.Section,
 	if sec.Query != "" && sec.Label == "" {
 		_ = a.Store.AddSectionThreads(account, sec.Name, missing)
 	}
-	return len(missing), nil
+	got := 0 // stored now: a copy sent back to the queue (older than a change here) comes later
+	for _, id := range missing {
+		if a.Store.HasThread(account, id) {
+			got++
+		}
+	}
+	return got, nil
 }
 
 // SearchServer runs a Gmail search on the server, caches the threads it

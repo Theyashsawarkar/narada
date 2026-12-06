@@ -47,6 +47,7 @@ type WhatsApp struct {
 	SendErr   error               // Send fails with this
 	Groups    map[string]string   // group JID → name
 	People    map[string]string   // JID → contact name
+	Hidden    map[string]string   // a hidden id's digits → the phone number behind it, once WhatsApp told it
 	// History is played when narada connects for the first time.
 	History []whatsapp.Message
 	Chats   []whatsapp.Chat
@@ -563,4 +564,17 @@ func (w *WhatsApp) ReceiveReaction(r whatsapp.Reaction) {
 	if h != nil {
 		h(whatsapp.Event{Reactions: []whatsapp.Reaction{r}})
 	}
+}
+
+// PhonesOf is the phone number behind each hidden id the fake knows.
+func (c *WhatsAppConn) PhonesOf(_ context.Context, hidden []string) map[string]string {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	out := map[string]string{}
+	for _, h := range hidden {
+		if pn := c.w.Hidden[h]; pn != "" {
+			out[h] = pn
+		}
+	}
+	return out
 }

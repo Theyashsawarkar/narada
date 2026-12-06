@@ -2,12 +2,18 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"io"
+	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
@@ -36,21 +42,50 @@ func (a *App) SyncMail(ctx context.Context, account string) ([]News, error) {
 	}
 	c, err := a.Client(account)
 	if err != nil {
+		_ = a.Store.SetError(account, err.Error()) // not signed in: the screen and the bar say so
 		return nil, err
 	}
 	unlock, ok := a.lock("mail-" + account)
 	if !ok {
-		return nil, nil // another narada is syncing this account right now
+		return nil, ErrBusy // another narada is syncing this account right now
 	}
 	defer unlock()
+	before := a.stored(account).Load()
 	news, err := a.syncMail(ctx, c, acc)
 	if err != nil {
-		_ = a.Store.SetError(account, err.Error())
+		if google.IsAuthExpired(err) {
+			a.ForgetClient(account) // a sign-in elsewhere is picked up
+		}
+		if google.IsTransient(err) && a.stored(account).Load() > before {
+			// Gmail slowed it down, but the newest mail is in and the
+			// rest is on its way: not an error, the next sync goes on
+			_ = a.Store.SetMailProgress(account)
+			return news, nil
+		}
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			// stopped by us (narada quitting): nothing to say
+		case errors.As(err, new(*threadError)):
+			// one thread Gmail won't give: the rest of the mail is fine;
+			// it is tried a few more times, then set aside (listed)
+			_ = a.Store.SetMailWait(account, fmt.Sprintf("Gmail couldn't give a thread (%s); trying again, set aside after %d tries",
+				strings.TrimPrefix(a.explain(account, err), "Gmail refused it: "), 5))
+			return news, nil
+		case google.IsTransient(err):
+			// passing: mail waits, it isn't broken (no red, no "failed")
+			_ = a.Store.SetMailWait(account, a.explain(account, err))
+		default:
+			_ = a.Store.SetError(account, a.explain(account, err))
+		}
 		return news, err
 	}
 	// then a slice of older mail, until the whole mailbox is here
 	if _, err := a.backfill(ctx, c, acc.Name, BackfillBudget); err != nil && ctx.Err() == nil {
-		_ = a.Store.SetError(account, "older mail: "+err.Error())
+		if google.IsTransient(err) {
+			_ = a.Store.SetMailWait(account, "older mail: "+a.explain(account, err)) // passing
+		} else {
+			_ = a.Store.SetError(account, "older mail: "+a.explain(account, err))
+		}
 	}
 	return news, nil
 }
@@ -95,6 +130,9 @@ func (a *App) backfill(ctx context.Context, c *google.Client, account string, bu
 	if !ok {
 		return 0, nil
 	}
+	if a.Store.PendingCount(account) > 0 {
+		return 0, nil // new mail first: older mail once the queue is empty
+	}
 	b := a.Store.Backfill(account)
 	if b.Query != q { // first run, or keep changed: start over
 		b = store.Backfill{Query: q}
@@ -121,7 +159,18 @@ func (a *App) backfill(ctx context.Context, c *google.Client, account string, bu
 		}
 		if len(missing) > 0 {
 			if _, err := a.fetchThreads(ctx, c, acc, missing, false); err != nil {
-				return fetched, err // the page is kept: tried again next time
+				var te *threadError
+				if !errors.As(err, &te) {
+					return fetched, err // the page is kept: tried again next time
+				}
+				// threads that fail for their own reason go to the download
+				// queue (tried a few times, then set aside); the page goes on
+				if err := a.Store.AddPendingLast(account, te.ids); err != nil {
+					return fetched, err
+				}
+				for _, id := range te.ids {
+					a.Store.PendingFailed(account, id, store.SetAsideTries)
+				}
 			}
 			fetched += len(missing)
 		}
@@ -140,17 +189,40 @@ func (a *App) backfill(ctx context.Context, c *google.Client, account string, bu
 }
 
 func (a *App) syncMail(ctx context.Context, c *google.Client, acc store.Account) ([]News, error) {
-	var touched []string
-	var historyID string
+	historyID := acc.HistoryID
 	fresh := acc.HistoryID == ""
 	if !fresh {
-		ids, hid, err := c.History(ctx, acc.HistoryID)
+		ch, hid, err := c.Changes(ctx, acc.HistoryID)
 		if google.IsNotFound(err) {
 			fresh = true
 		} else if err != nil {
 			return nil, err
 		} else {
-			touched, historyID = ids, hid
+			// label changes (yours from any device, narada's own) are laid
+			// straight on the local copy: no download for them; only
+			// threads with new or deleted messages, or not here yet, are
+			// fetched
+			ids := ch.Threads
+			for _, id := range ch.Deleted {
+				_ = a.Store.ForgetVersion(acc.Name, id) // stale: the download replaces it
+			}
+			for _, l := range ch.Labels {
+				if thread, ok := a.Store.ApplyMessageLabels(acc.Name, l.MsgID, l.Add, l.Remove, l.HistoryID); ok {
+					a.overlayQueued(acc.Name, thread)
+				} else {
+					ids = append(ids, l.ThreadID)
+				}
+			}
+			// the changed threads are safe in the queue: the history id
+			// moves on now, so a rate limit or a crash halfway through the
+			// downloads never makes the next sync start over
+			if err := a.Store.AddPending(acc.Name, ids, true); err != nil {
+				return nil, err
+			}
+			if err := a.Store.SetHistoryID(acc.Name, hid); err != nil {
+				return nil, err
+			}
+			historyID = hid
 		}
 	}
 	if fresh {
@@ -166,16 +238,17 @@ func (a *App) syncMail(ctx context.Context, c *google.Client, acc store.Account)
 		if err != nil {
 			return nil, err
 		}
-		// a first sync cut short (rate limit, network) resumes: threads
-		// fetched in the last day are kept, not fetched again
+		// threads fetched in the last day are kept, not fetched again
 		cutoff := time.Now().Add(-24 * time.Hour).UnixMilli()
-		touched = touched[:0]
-		for _, id := range ids {
-			if !a.Store.FetchedSince(acc.Name, id, cutoff) {
-				touched = append(touched, id)
+		var todo []string
+		for i := len(ids) - 1; i >= 0; i-- { // oldest first: the newest is fetched first
+			if !a.Store.FetchedSince(acc.Name, ids[i], cutoff) {
+				todo = append(todo, ids[i])
 			}
 		}
-		historyID = hid
+		if err := a.Store.AddPending(acc.Name, todo, false); err != nil {
+			return nil, err
+		}
 		if labels, err := c.Labels(ctx); err == nil {
 			var ls []store.Label
 			for _, l := range labels {
@@ -183,34 +256,139 @@ func (a *App) syncMail(ctx context.Context, c *google.Client, acc store.Account)
 			}
 			_ = a.Store.PutLabels(acc.Name, ls)
 		}
+		if err := a.Store.SetHistoryID(acc.Name, hid); err != nil {
+			return nil, err
+		}
+		historyID = hid
 	}
 	// sections with a server-side query
-	sectionIDs := map[string][]string{}
 	for _, s := range a.allSections() {
 		if s.Query == "" {
 			continue
 		}
 		ids, err := c.ListThreads(ctx, s.Query, nil, 100)
 		if err != nil {
-			return nil, fmt.Errorf("section %s: %w", s.Name, err)
+			// one section's query failing doesn't hold up the mail: it
+			// keeps its threads and is asked again next time
+			log.Printf("%s: section %s: %v", acc.Name, s.Name, err)
+			if google.IsRateLimit(err) || google.IsAuthExpired(err) {
+				break
+			}
+			continue
 		}
-		sectionIDs[s.Name] = ids
-		for _, id := range ids {
-			if !a.Store.HasThread(acc.Name, id) {
-				touched = append(touched, id)
+		if err := a.Store.SetSectionThreads(acc.Name, s.Name, ids); err != nil {
+			return nil, err
+		}
+		var missing []string
+		for i := len(ids) - 1; i >= 0; i-- {
+			if !a.Store.HasThread(acc.Name, ids[i]) {
+				missing = append(missing, ids[i])
 			}
 		}
-	}
-	news, err := a.fetchThreads(ctx, c, acc, dedupe(touched), !fresh)
-	if err != nil {
-		return nil, err
-	}
-	for name, ids := range sectionIDs {
-		if err := a.Store.SetSectionThreads(acc.Name, name, ids); err != nil {
+		// older mail a section found waits behind new mail
+		if err := a.Store.AddPendingLast(acc.Name, missing); err != nil {
 			return nil, err
 		}
 	}
+	news, done, progressed, err := a.drainPending(ctx, c, acc)
+	if err != nil {
+		var te *threadError
+		if errors.As(err, &te) && progressed {
+			_ = a.Store.SetMailProgress(acc.Name) // the rest came: only these wait
+		}
+		return news, err
+	}
+	if !done {
+		// out of time for this round: what came is kept, the next sync
+		// goes on from here (newest mail in only if anything came)
+		if progressed {
+			return news, a.Store.SetMailProgress(acc.Name)
+		}
+		return news, nil
+	}
 	return news, a.Store.SetHistory(acc.Name, historyID)
+}
+
+// stored counts the threads this process has stored for an account (a
+// sync that stored any made progress, whatever else went wrong).
+func (a *App) stored(account string) *atomic.Int64 {
+	v, _ := a.storedN.LoadOrStore(account, new(atomic.Int64))
+	return v.(*atomic.Int64)
+}
+
+// pendingChunk is the most queued threads one round of downloads takes.
+var pendingChunk = 60
+
+// drainReserve is the time a sync keeps back at the end: it stops
+// downloading with this much left, so it ends cleanly, not mid-thread.
+var drainReserve = 20 * time.Second
+
+// drainPending downloads the queued threads, newest first, until none are
+// left (done), the time is nearly up, or Google refuses.
+func (a *App) drainPending(ctx context.Context, c *google.Client, acc store.Account) (news []News, done, progressed bool, err error) {
+	total, fetched := a.Store.PendingCount(acc.Name), 0
+	progress := a.Progress // one bar over every round
+	stored := a.stored(acc.Name).Load()
+	// threads that failed for their own reason this time: left for the
+	// next sync (and set aside after a few), never blocking the rest
+	var own *threadError
+	skip := map[string]bool{}
+	finish := func(done bool, err error) ([]News, bool, bool, error) {
+		if err == nil && own != nil {
+			err = own
+		}
+		progressed = a.stored(acc.Name).Load() > stored
+		return news, done, progressed, err
+	}
+	for {
+		chunk := pendingChunk
+		if dl, ok := ctx.Deadline(); ok {
+			left := time.Until(dl) - drainReserve
+			if left <= 0 {
+				return finish(false, nil)
+			}
+			// as many as the pace allows in the time left (10 units each)
+			rate, _ := c.Throttled()
+			chunk = min(chunk, max(6, int(left.Seconds()*rate/10)))
+		}
+		batch, err := a.Store.Pending(acc.Name, chunk+len(skip))
+		if err != nil {
+			return finish(false, err)
+		}
+		var ids []string
+		notify := map[string]bool{}
+		for _, p := range batch {
+			if !skip[p.ID] && len(ids) < chunk {
+				ids = append(ids, p.ID)
+				notify[p.ID] = p.Notify
+				skip[p.ID] = true // once per drain: one still queued after it waits for the next sync
+			}
+		}
+		if len(ids) == 0 {
+			return finish(a.Store.PendingCount(acc.Name) == 0, nil)
+		}
+		base := fetched
+		var each func(d, t int)
+		if progress != nil {
+			each = func(d, _ int) { progress(base+d, max(total, base+d)) }
+		}
+		n, err := a.fetchThreadsNotify(ctx, c, acc, ids, notify, each)
+		fetched += len(ids)
+		news = append(news, n...)
+		var te *threadError
+		switch {
+		case errors.As(err, &te):
+			if own == nil {
+				own = &threadError{err: te.err}
+			}
+			own.ids = append(own.ids, te.ids...)
+		case err != nil:
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+				return finish(false, nil) // our own time ran out: the rest next time
+			}
+			return finish(false, err)
+		}
+	}
 }
 
 func dedupe(ids []string) []string {
@@ -225,12 +403,29 @@ func dedupe(ids []string) []string {
 	return out
 }
 
+// fetchThreads downloads threads into the local copy (notify: tell about
+// new mail in them).
 func (a *App) fetchThreads(ctx context.Context, c *google.Client, acc store.Account, ids []string, notify bool) ([]News, error) {
-	type res struct {
-		id  string
-		t   google.GmailThread
-		err error
+	n := map[string]bool{}
+	for _, id := range ids {
+		n[id] = notify
 	}
+	return a.fetchThreadsNotify(ctx, c, acc, ids, n, a.Progress)
+}
+
+// fetchThreadsNotify downloads threads, six at a time. Each one fetched
+// (or found gone) leaves the pending queue. When Google says "too fast"
+// no more are started: the rest wait in the queue for the next sync.
+func (a *App) fetchThreadsNotify(ctx context.Context, c *google.Client, acc store.Account, ids []string, notify map[string]bool, progress func(done, total int)) ([]News, error) {
+	type res struct {
+		id      string
+		t       google.GmailThread
+		err     error
+		started int64 // when its download began
+	}
+	// background work: what you do goes before it in Gmail's pace
+	wctx, stop := context.WithCancel(google.LowPriority(ctx))
+	defer stop()
 	jobs := make(chan string)
 	out := make(chan res)
 	var wg sync.WaitGroup
@@ -239,8 +434,9 @@ func (a *App) fetchThreads(ctx context.Context, c *google.Client, acc store.Acco
 		go func() {
 			defer wg.Done()
 			for id := range jobs {
-				t, err := c.GetThread(ctx, id)
-				out <- res{id, t, err}
+				started := time.Now().UnixMilli()
+				t, err := c.GetThread(wctx, id)
+				out <- res{id, t, err, started}
 			}
 		}()
 	}
@@ -249,36 +445,78 @@ func (a *App) fetchThreads(ctx context.Context, c *google.Client, acc store.Acco
 		for _, id := range ids {
 			select {
 			case jobs <- id:
-			case <-ctx.Done():
+			case <-wctx.Done():
 				return
 			}
 		}
 	}()
 	go func() { wg.Wait(); close(out) }()
 
-	since := acc.MailSynced - 60_000
+	// news only for mail of the last day at most: a sync catching up
+	// after a week away doesn't announce the whole week
+	since := max(acc.MailSynced-60_000, time.Now().Add(-24*time.Hour).UnixMilli())
 	var news []News
 	var firstErr error
+	var own *threadError // threads that failed for their own reason
 	done := 0
 	for r := range out {
 		done++
-		if a.Progress != nil {
-			a.Progress(done, len(ids))
+		if progress != nil {
+			progress(done, len(ids))
 		}
 		if r.err != nil {
 			if google.IsNotFound(r.err) {
 				_ = a.Store.DeleteThread(acc.Name, r.id)
+				_ = a.Store.DonePending(acc.Name, r.id)
 				continue
 			}
-			if firstErr == nil {
+			if ownFault(r.err) {
+				// this thread's own failure: the others go on
+				if own == nil {
+					own = &threadError{err: r.err}
+				}
+				own.ids = append(own.ids, r.id)
+			} else if firstErr == nil || errors.Is(firstErr, context.Canceled) && ctx.Err() == nil {
 				firstErr = r.err
+			}
+			switch {
+			case google.IsRateLimit(r.err) || google.IsAuthExpired(r.err):
+				stop() // the others stop too: no use asking again now
+			case ownFault(r.err) && ctx.Err() == nil && wctx.Err() == nil:
+				// this thread itself fails (too big, unreadable): a few
+				// more tries, then set aside so it can't block the rest
+				if a.Store.PendingFailed(acc.Name, r.id, store.SetAsideTries) {
+					log.Printf("%s: thread %s set aside after 5 failed downloads: %v", acc.Name, r.id, r.err)
+				}
 			}
 			continue
 		}
 		t, msgs := convertThread(acc, r.t)
-		if err := a.Store.PutThread(acc.Name, t, msgs); err != nil && firstErr == nil {
-			firstErr = err
+		a.applyQueuedChanges(acc.Name, &t, msgs, r.started)
+		err := store.ErrOlder // a copy that can't be placed against a change of unknown version: as an older one
+		if !a.Store.UnknownDoneSince(acc.Name, r.id, r.started) {
+			err = a.Store.PutThread(acc.Name, t, msgs)
 		}
+		if err != nil {
+			if errors.Is(err, store.ErrOlder) {
+				// Gmail's copy was from before a change already here:
+				// fetched again (still queued), never taken for stored; one
+				// that keeps coming back older is set aside like a thread
+				// that keeps failing (it can't block the account for good)
+				if a.Store.HasPending(acc.Name, r.id) {
+					a.Store.PendingFailed(acc.Name, r.id, store.SetAsideTries)
+				} else {
+					_ = a.Store.AddPending(acc.Name, []string{r.id}, false)
+				}
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		_ = a.Store.DonePending(acc.Name, r.id)
+		a.stored(acc.Name).Add(1)
 		for _, m := range msgs {
 			sent := has(m.Labels, "SENT")
 			if sent {
@@ -288,7 +526,7 @@ func (a *App) fetchThreads(ctx context.Context, c *google.Client, acc store.Acco
 			} else {
 				_ = a.Store.NoteContact(acc.Name, m.FromAddr, m.FromName, false, m.Date)
 			}
-			if notify && acc.MailSynced > 0 && !sent && m.Date > since && has(m.Labels, "UNREAD") && has(m.Labels, "INBOX") &&
+			if notify[r.id] && !sent && m.Date > since && has(m.Labels, "UNREAD") && has(m.Labels, "INBOX") &&
 				a.Store.FirstNotify(acc.Name, "m:"+m.ID) {
 				news = append(news, News{Account: acc.Name, Title: displayName(m.FromName, m.FromAddr), Body: m.Subject, Key: t.ID})
 			}
@@ -297,7 +535,112 @@ func (a *App) fetchThreads(ctx context.Context, c *google.Client, acc store.Acco
 	if firstErr != nil {
 		return news, firstErr
 	}
-	return news, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return news, err
+	}
+	if own != nil {
+		return news, own
+	}
+	return news, nil
+}
+
+// ownFault: a download failed because of the thread itself (Gmail
+// refused it, or sent what can't be read), not because it was stopped,
+// slowed down, signed out or refused for the whole account. Only those
+// count toward setting a thread aside.
+func ownFault(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		google.IsTransient(err) || google.IsAuthExpired(err) || google.IsRateLimit(err) {
+		return false
+	}
+	var e *google.APIError
+	if errors.As(err, &e) {
+		// Gmail refusing this one thread (not the account, not a sign-in)
+		return e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 403 && e.Status != 404 && e.Status != 429
+	}
+	// an answer that can't be read
+	var se *json.SyntaxError
+	var te *json.UnmarshalTypeError
+	return errors.As(err, &se) || errors.As(err, &te) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// threadError is a download that failed because of the thread itself
+// (ownFault); the rest of the mail is fine.
+type threadError struct {
+	ids []string
+	err error // the first one's
+}
+
+func (e *threadError) Error() string {
+	return fmt.Sprintf("%d thread(s) %s: %v", len(e.ids), strings.Join(e.ids, ", "), e.err)
+}
+func (e *threadError) Unwrap() error { return e.err }
+
+// overlayQueued lays the changes still waiting to reach Gmail over a
+// thread's labels in the local copy (after Gmail's own news about it).
+func (a *App) overlayQueued(account, thread string) {
+	for _, ch := range a.Store.QueuedLabelChanges(account, thread) {
+		add, remove := opLabels(ch.Op, ch.Add, ch.Remove)
+		_ = a.applyLocally(account, thread, ch.Messages, ch.Op, len(ch.Threads), add, remove)
+	}
+}
+
+// ErrBusy: another narada (the background sync) is syncing this account
+// right now; what it brings is in the local copy when it's done.
+var ErrBusy = errors.New("the background sync is syncing it now")
+
+// applyQueuedChanges lays the label changes still waiting to reach Gmail
+// over a thread Gmail just sent, so a sync never undoes on the screen
+// what you did a moment ago (it is in the queue, on its way).
+func (a *App) applyQueuedChanges(account string, t *store.Thread, msgs []store.Message, started int64) {
+	// changes that reached Gmail after this download began (its copy is
+	// from before them), then those still on their way
+	changes := append(a.Store.DoneSince(account, t.ID, started, t.Version), a.Store.QueuedLabelChanges(account, t.ID)...)
+	for _, ch := range changes {
+		add, remove := ch.Add, ch.Remove
+		switch ch.Op {
+		case store.OpTrash:
+			add, remove = []string{"TRASH"}, []string{"INBOX"}
+		case store.OpUntrash:
+			add, remove = []string{"INBOX"}, []string{"TRASH"}
+		}
+		if len(ch.Messages) > 0 {
+			// it names its messages: only those (a reply that came after
+			// it keeps its own labels), and the thread's from its messages
+			all := make([][]string, len(msgs))
+			for i := range msgs {
+				if slices.Contains(ch.Messages, msgs[i].ID) {
+					msgs[i].Labels = changeLabels(msgs[i].Labels, add, remove)
+				}
+				all[i] = msgs[i].Labels
+			}
+			t.Labels = store.ThreadLabelsFrom(all)
+			continue
+		}
+		t.Labels = changeLabels(t.Labels, add, remove)
+		for i := range msgs {
+			msgs[i].Labels = changeLabels(msgs[i].Labels, add, remove)
+		}
+	}
+}
+
+func changeLabels(labels, add, remove []string) []string {
+	set := map[string]bool{}
+	for _, l := range labels {
+		set[l] = true
+	}
+	for _, l := range add {
+		set[l] = true
+	}
+	for _, l := range remove {
+		delete(set, l)
+	}
+	out := make([]string, 0, len(set))
+	for l := range set {
+		out = append(out, l)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func has(list []string, s string) bool {
@@ -318,6 +661,7 @@ func displayName(name, addr string) string {
 
 func convertThread(acc store.Account, gt google.GmailThread) (store.Thread, []store.Message) {
 	t := store.Thread{Account: acc.Name, ID: gt.ID}
+	t.Version, _ = strconv.ParseInt(gt.HistoryID, 10, 64)
 	labels := map[string]bool{}
 	allTrash := true
 	var names []string
@@ -410,7 +754,9 @@ func (a *App) SyncChat(ctx context.Context, account string) ([]News, error) {
 	defer unlock()
 	news, err := a.syncChat(ctx, c, acc)
 	if err != nil {
-		_ = a.Store.SetError(account, "chat: "+err.Error())
+		if !errors.Is(ctx.Err(), context.Canceled) { // stopped by us (narada quitting): not an error
+			_ = a.Store.SetChatError(account, a.explain(account, err))
+		}
 	}
 	return news, err
 }
@@ -755,10 +1101,18 @@ func (a *App) dmName(ctx context.Context, c *google.Client, account, space, me s
 func (a *App) SyncAll(ctx context.Context) ([]News, map[string]error) {
 	errs := map[string]error{}
 	var news []News
-	for _, name := range a.AccountNames() {
-		n, err := a.SyncMail(ctx, name)
+	names := a.AccountNames()
+	for i, name := range names {
+		// each account gets its share of the time left, so the first one
+		// catching up never leaves the others none
+		actx, cancel := ctx, context.CancelFunc(func() {})
+		if dl, ok := ctx.Deadline(); ok {
+			actx, cancel = context.WithTimeout(ctx, time.Until(dl)/time.Duration(len(names)-i))
+		}
+		n, err := a.SyncMail(actx, name)
+		cancel()
 		news = append(news, n...)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrBusy) { // busy: the other narada brings it
 			errs[name] = err
 		}
 		n, err = a.SyncChat(ctx, name)

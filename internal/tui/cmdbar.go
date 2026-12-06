@@ -93,6 +93,11 @@ var shortCommands = []command{
 		m.mode, m.newsTop = modeNews, 0
 		return m, nil
 	}},
+	{name: "queue", desc: "Show mail waiting for Gmail: changes on their way or refused (retry, cancel)", run: func(m Model, _ string, _ int) (tea.Model, tea.Cmd) {
+		m.mode, m.queueSel, m.queueAsk = modeQueue, 0, 0
+		m.reload()
+		return m, nil
+	}},
 	{name: "quit", act: "quit"},
 	{name: "q", act: "quit"},
 	{name: "qa", act: "quit"},
@@ -588,18 +593,7 @@ func runLabel(m Model, arg string, _ int) (tea.Model, tea.Cmd) {
 	on := !ts[0].Has(id)
 	a := m.a
 	return m, m.act(map[bool]string{true: "label added", false: "label removed"}[on], func(ctx context.Context) error {
-		for _, t := range ts {
-			var err error
-			if on {
-				err = a.Modify(ctx, t.Account, t.ID, []string{id}, nil)
-			} else {
-				err = a.Modify(ctx, t.Account, t.ID, nil, []string{id})
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return labelAll(ctx, a, ts, id, on)
 	})
 }
 

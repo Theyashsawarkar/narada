@@ -180,6 +180,9 @@ func (m Model) View() string {
 	case m.mode == modeCommand:
 		box := m.commandPopup()
 		body = strings.Split(overlayAt(strings.Join(body, "\n"), box, m.w, max(0, (bh-len(box))/3)), "\n")
+	case m.mode == modeQueue:
+		box := m.queuePopup()
+		body = strings.Split(overlayAt(strings.Join(body, "\n"), box, m.w, max(0, (bh-len(box))/3)), "\n")
 	case m.mode == modeNews:
 		box := m.newsPopup()
 		body = strings.Split(overlayAt(strings.Join(body, "\n"), box, m.w, max(0, (bh-len(box))/2)), "\n")
@@ -351,7 +354,8 @@ func (m Model) outgoingView(kind string, out store.Outgoing, note string, w int)
 	s := m.styles
 	var lines []string
 	if note != "" {
-		lines = append(lines, s.muted.Render(note), "")
+		lines = append(lines, wrapStyled(s.muted, note, max(20, w-4))...)
+		lines = append(lines, "")
 	}
 	field := func(k, v string) {
 		if v != "" {

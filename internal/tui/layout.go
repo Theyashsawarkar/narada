@@ -145,7 +145,7 @@ func (m Model) topBar() string {
 	if m.launch == "demo" {
 		right = s.peach.Render("demo · example mail  ") + right
 	}
-	if !m.older.Done && m.older.Total > m.older.Have && !small {
+	if !m.older.Done && m.older.Total > m.older.Have && !small && len(m.queueParts()) == 0 {
 		const n = 8
 		filled := min(n, m.older.Have*n/max(1, m.older.Total))
 		bar := s.accent.Render(strings.Repeat("▰", filled)) + s.muted.Render(strings.Repeat("▱", n-filled))
@@ -287,6 +287,11 @@ func (m Model) sectionStrip() string {
 	if m.w < 110 || m.inAISection() {
 		hint = ""
 	}
+	// mail waiting for Gmail takes the idle hint's place, at the width
+	// the sections leave it (never pushing a section off)
+	if len(m.queueParts()) > 0 {
+		hint = m.queueBar(m.w - lipgloss.Width(" "+strings.Join(parts, "")) - 3)
+	}
 	// too narrow for all of them: the ones before drop off, never the
 	// current one
 	more := ""
@@ -337,6 +342,8 @@ func (m Model) modeLook() (string, string) {
 		return "SEARCH", s.c.Mauve
 	case modeHelp:
 		return "KEYS", s.c.Mauve
+	case modeQueue:
+		return "QUEUE", s.c.Yellow
 	case modeApprove:
 		return "APPROVE", s.c.Peach
 	case modeReview:
@@ -366,11 +373,14 @@ func (m Model) footerView() string {
 	if m.confirm != nil {
 		left += " " + s.peach.Bold(true).Render(m.confirm.question)
 	}
-	for _, k := range m.barKeys() {
-		left += "  " + s.round(s.keycap, k[0]) + s.sub.Render(" "+k[1])
-	}
+	keys := m.barKeys()
 	right := ""
 	switch {
+	case m.toast == "" && m.mode == modeNormal && !m.leader && !m.visual && m.queueUrgent() != "" && !m.queueFits():
+		// a refusal the section line has no room for: here, never lost
+		right = m.queueUrgent()
+	case m.toast != "" && m.toastWait:
+		right = s.yellow.Render(m.toast)
 	case m.toast != "":
 		right = s.green.Render(m.toast)
 	case m.mode == modeNormal && !m.leader && !m.visual:
@@ -379,7 +389,16 @@ func (m Model) footerView() string {
 	if rw := lipgloss.Width(right); rw > m.w/2 {
 		right = ansi.Truncate(right, m.w/2, "…")
 	}
-	return row(ansi.Truncate(left, max(10, m.w-lipgloss.Width(right)-2), ""), right+" ", m.w)
+	// whole hints only: one that doesn't fit is left out, never cut
+	room := m.w - lipgloss.Width(right) - 2
+	for _, k := range keys {
+		hint := "  " + s.round(s.keycap, k[0]) + s.sub.Render(" "+k[1])
+		if lipgloss.Width(left)+lipgloss.Width(hint) > room {
+			break
+		}
+		left += hint
+	}
+	return row(ansi.Truncate(left, max(10, room), ""), right+" ", m.w)
 }
 
 // barKeys are the keys the bar shows for what you're doing now.
@@ -454,6 +473,11 @@ func (m Model) barKeys() [][2]string {
 		return [][2]string{{"enter", "send"}, {"esc", "normal mode"}, {"alt+enter", "new line"}, {"ctrl+o", "file"}, {"ctrl+t", "later"}}
 	case modeHelp:
 		return [][2]string{{"↑↓", "scroll"}, {"type", "to filter"}, {"esc", "close"}}
+	case modeQueue:
+		if m.queueAsk != 0 {
+			return [][2]string{{"y", "yes, cancel it"}, {"any other key", "keep it"}}
+		}
+		return [][2]string{{"j/k", "pick"}, {"R", "send now"}, {"x", "cancel"}, {"esc", "close"}}
 	case modeAIWrite:
 		switch {
 		case m.aw == nil:
