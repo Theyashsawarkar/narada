@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v0.15.2 -- 2026-12-07
+
+- **Google Chat: what you read is read on the phone and the web too.** A chat seen on the screen (or read by an agent) up to its newest message left that message unread in Chat's own read state, which keeps microseconds where narada keeps milliseconds; the read time now covers the whole millisecond. A chat marked read or unread while Chat couldn't be reached (the network down, Chat having a bad moment) changed only here, and a later sync that brought a new message brought the old ones back as unread; the read state now waits (schema v26, `chat_read_pending`) and goes with the next sync, and syncs meanwhile keep what you did. Marking several chats read or unread tries every one, even when Chat refuses one.
+
 ## v0.15.1 -- 2026-12-07
 
 Everything in v0.15.0 (whose release build stopped on a test file left out of the repository), and Esc in the compose screen.

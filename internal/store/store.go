@@ -136,7 +136,7 @@ func Open(path string) (*Store, error) {
 }
 
 // schemaVersion: bump it with a step in migrate.
-const schemaVersion = 25
+const schemaVersion = 26
 
 func migrate(db *sql.DB) error {
 	var v int
@@ -417,6 +417,14 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if v < 26 {
+		// v26: a chat's read time Google Chat hasn't taken yet (marked read
+		// or unread while it couldn't be reached), sent again at each sync
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS chat_read_pending (account TEXT NOT NULL, space TEXT NOT NULL,
+		  read_at INTEGER NOT NULL, PRIMARY KEY (account, space))`); err != nil {
+			return err
+		}
+	}
 	if err := ensureQueueSchema(db); err != nil {
 		return err
 	}
@@ -451,6 +459,8 @@ func ensureQueueSchema(db *sql.DB) error {
 		`ALTER TABLE accounts ADD COLUMN mail_progress INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE accounts ADD COLUMN chat_error TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE accounts ADD COLUMN mail_wait TEXT NOT NULL DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS chat_read_pending (account TEXT NOT NULL, space TEXT NOT NULL, read_at INTEGER NOT NULL,
+		  PRIMARY KEY (account, space))`,
 	} {
 		if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -2075,6 +2085,53 @@ func (s *Store) LastOtherMessage(account, space string) int64 {
 func (s *Store) ForceSpaceRead(account, space string, when int64) error {
 	_, err := s.exec(`UPDATE spaces SET last_read=? WHERE account=? AND name=?`, when, account, space)
 	return err
+}
+
+// ChatReadPending is a chat's read time Google Chat hasn't taken yet.
+type ChatReadPending struct {
+	Space  string
+	ReadAt int64 // Unix nanoseconds: Chat's times are finer than ours
+}
+
+// SetChatReadPending notes the read time a space is to have at Google
+// (the newest wins: it is what you did last).
+func (s *Store) SetChatReadPending(account, space string, readAt int64) error {
+	_, err := s.exec(`INSERT INTO chat_read_pending(account,space,read_at) VALUES(?,?,?)
+	  ON CONFLICT(account,space) DO UPDATE SET read_at=excluded.read_at`, account, space, readAt)
+	return err
+}
+
+// DropChatReadPending forgets a read time Google took; only that one, so a
+// newer mark made meanwhile still goes.
+func (s *Store) DropChatReadPending(account, space string, readAt int64) error {
+	_, err := s.exec(`DELETE FROM chat_read_pending WHERE account=? AND space=? AND read_at=?`, account, space, readAt)
+	return err
+}
+
+// ChatReadsPending lists the read times waiting for Google Chat.
+func (s *Store) ChatReadsPending(account string) ([]ChatReadPending, error) {
+	rows, err := s.db.Query(`SELECT space, read_at FROM chat_read_pending WHERE account=?`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatReadPending
+	for rows.Next() {
+		var p ChatReadPending
+		if err := rows.Scan(&p.Space, &p.ReadAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ChatReadIsPending: this space's read time hasn't reached Google Chat
+// yet, so the one Chat has is older than what you did here.
+func (s *Store) ChatReadIsPending(account, space string) bool {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM chat_read_pending WHERE account=? AND space=?`, account, space).Scan(&n)
+	return n > 0
 }
 
 func (s *Store) SetSpaceSynced(account, space string, when int64) error {
