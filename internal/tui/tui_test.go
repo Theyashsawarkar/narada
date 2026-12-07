@@ -123,7 +123,8 @@ func TestComposer(t *testing.T) {
 	if m.mode != modeCompose || !strings.Contains(m.View(), "new mail") {
 		t.Fatal("c should open the compose screen")
 	}
-	// autocomplete from contacts: Tab takes the suggestion
+	// it opens read-only (i types); autocomplete from contacts: Tab takes the suggestion
+	m = press(m, "i")
 	m = typeText(m, "pri")
 	if len(m.comp.sugg) == 0 || m.comp.sugg[0].Addr != "priya.k@example.com" || !strings.Contains(m.View(), "Priya Kulkarni") {
 		t.Fatalf("suggestions: %+v", m.comp.sugg)
@@ -172,6 +173,10 @@ func TestComposer(t *testing.T) {
 	if m.mode != modeCompose || m.comp.focus != fBody || !strings.Contains(m.View(), "ctrl+q shows it") || !strings.Contains(m.View(), "replying to") {
 		t.Fatalf("reply composer: focus %d", m.comp.focus)
 	}
+	if !m.comp.vim {
+		t.Fatal("a reply opens read-only")
+	}
+	m = press(m, "i")
 	m = typeText(m, "Yes.")
 	m = press(m, "ctrl+s")
 	q, _ = m.a.Store.Outbox(store.StatusQueued)
@@ -181,7 +186,7 @@ func TestComposer(t *testing.T) {
 	}
 
 	// Esc: once warns when something is written, twice discards
-	m = press(m, "o", "tab", "tab", "tab")
+	m = press(m, "o", "tab", "tab", "tab", "i")
 	m = typeText(m, "unsent")
 	m = press(m, "esc") // the body's own NORMAL first
 	if m.mode != modeCompose || !m.comp.vim {
@@ -253,7 +258,7 @@ func TestSearchScopes(t *testing.T) {
 
 func TestSchedule(t *testing.T) {
 	m := model(t)
-	m = press(m, "o")
+	m = press(m, "o", "i")
 	m = typeText(m, "rohan.d@example.com")
 	m = press(m, "tab")
 	m = typeText(m, "later")

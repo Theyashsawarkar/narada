@@ -2,6 +2,11 @@
 
 Newest first.
 
+## Unreleased
+
+- **Writing a mail opens read-only**, like every form: a new mail, a reply, a forward or an agent's message to edit opens in the compose screen's NORMAL, so keys meant for the list (pressed a moment too late) change nothing. `i` (or `Enter`, `a`, `I`, `A`) types in the field you're on, `j` / `k` move between fields (in the body, lines), `Tab` moves too; `Esc` while typing goes back to read-only with the text and cursor kept, in To, Cc, Bcc and Subject as in the body, and `Esc` (or `q`) there closes the mail, asking first once something is written. The Ctrl keys (`Ctrl+s` send, `Ctrl+t`, `Ctrl+o`...) work either way. `message_box_vim = false` keeps the old way: typing at once.
+- **One Esc no longer throws away a mail with only recipients or a subject.** A mail counted as empty, and was discarded at the first Esc, while its body was empty; a recipient or a subject you added now counts as written, so Esc asks first (and the draft is kept on disk).
+
 ## v0.15.0 -- 2026-12-07
 
 Mail that keeps coming whatever Gmail says (ADR 12), and what you see is seen (ADR 13).

@@ -125,7 +125,7 @@ func TestMessageBoxVim(t *testing.T) {
 // The compose body has the same NORMAL; Esc twice more warns, then discards.
 func TestComposeBodyVim(t *testing.T) {
 	m := model(t)
-	m = press(m, "o", "tab", "tab", "tab")
+	m = press(m, "o", "tab", "tab", "tab", "i")
 	m = typeText(m, "dear team")
 	m = press(m, "esc", "0", "x")
 	if got := m.comp.body.Value(); got != "ear team" {
@@ -139,5 +139,82 @@ func TestComposeBodyVim(t *testing.T) {
 	m = typeText(m, "all")
 	if got := m.comp.body.Value(); got != "dear all" {
 		t.Fatalf("cw: %q", got)
+	}
+}
+
+// The compose screen opens read-only (forms do): stray letters change
+// nothing; i types in the field you're on, j/k move between fields, Esc
+// goes back to read-only and Esc again closes (asking first once written).
+func TestComposeOpensReadOnly(t *testing.T) {
+	m := model(t)
+	m = press(m, "o")
+	if !m.comp.vim || m.comp.focus != fTo {
+		t.Fatalf("compose should open read-only on To: vim=%v focus=%d", m.comp.vim, m.comp.focus)
+	}
+	if name, _ := m.modeLook(); name != "NORMAL" {
+		t.Fatalf("the pill: %s", name)
+	}
+	m = typeText(m, "xyz")
+	m = press(m, "x", "d", "backspace")
+	if m.comp.inputs[fTo].Value() != "" || len(m.comp.rcpt[fTo]) != 0 || !m.comp.empty() {
+		t.Fatalf("stray typing changed the mail: %q", m.comp.inputs[fTo].Value())
+	}
+	// i and a name typed in one burst: the name is typed, not dropped
+	m = typeText(m, "ipri")
+	if got := m.comp.inputs[fTo].Value(); got != "pri" || m.comp.vim {
+		t.Fatalf("ipri typed fast: %q vim=%v", got, m.comp.vim)
+	}
+	m = press(m, "ctrl+u", "esc")
+	m = press(m, "j")
+	if m.comp.focus != fSubject || !m.comp.vim {
+		t.Fatalf("j: focus=%d vim=%v", m.comp.focus, m.comp.vim)
+	}
+	m = press(m, "i")
+	m = typeText(m, "lunch")
+	if m.comp.subject.Value() != "lunch" {
+		t.Fatalf("i types: %q", m.comp.subject.Value())
+	}
+	m = press(m, "esc")
+	if m.mode != modeCompose || !m.comp.vim || m.comp.subject.Value() != "lunch" {
+		t.Fatal("esc while typing goes back to read-only, keeping the text")
+	}
+	m = press(m, "tab", "tab", "i")
+	m = typeText(m, "see you")
+	m = press(m, "esc", "esc")
+	if m.mode != modeCompose || !m.comp.armed || !m.comp.vim {
+		t.Fatal("esc with something written asks first and stays read-only")
+	}
+	m = press(m, "i", "esc", "esc")
+	if m.mode != modeCompose {
+		t.Fatal("a key after the warning: the next esc asks again, never discards")
+	}
+	m = press(m, "esc")
+	if m.mode != modeNormal || m.comp != nil {
+		t.Fatal("esc again discards")
+	}
+	// a recipient or a subject alone is something written: one Esc asks
+	m = press(m, "o", "j", "i")
+	m = typeText(m, "Lunch")
+	m = press(m, "esc", "esc")
+	if m.mode != modeCompose || !m.comp.armed {
+		t.Fatal("one esc threw away a subject")
+	}
+	m = press(m, "esc")
+	// keys typed fast from Subject go one at a time, across Files to the body
+	m = press(m, "o", "j")
+	m = typeText(m, "jjiok")
+	if m.comp.focus != fBody || m.comp.body.Value() != "ok" {
+		t.Fatalf("a burst across fields: focus=%d body=%q", m.comp.focus, m.comp.body.Value())
+	}
+	m = press(m, "esc", "esc", "esc")
+	// an empty mail closes at once
+	m = press(m, "o", "esc")
+	if m.mode != modeNormal {
+		t.Fatal("esc closes an empty mail")
+	}
+	m.a.Config.MessageBoxVim = new(bool)
+	m = press(m, "o")
+	if m.comp.vim {
+		t.Fatal("message_box_vim = false: compose opens typing")
 	}
 }
