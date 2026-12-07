@@ -208,7 +208,10 @@
 # keybind: Tmux/narada aidraft:normal | c | Request changes to Claude's draft (shorter, warmer, in Hindi, or your own words)
 # keybind: Tmux/narada aidraft:normal | Left / Right | Show the previous / next version of the draft
 # keybind: Tmux/narada aidraft:normal | n / Esc | Cancel Claude's draft (nothing is sent)
+# keybind: Tmux/narada compose:normal | i / a / I / A / Enter | Start typing in the field you're on (the compose screen opens read-only)
+# keybind: Tmux/narada compose:normal | j / k | Move to the next / previous field while read-only (in the body: a line down / up)
 # keybind: Tmux/narada compose:insert | Tab / Shift+Tab | Move to the next / previous field (Tab adds what you typed first)
+# keybind: Tmux/narada compose:insert | Esc | Stop typing: back to read-only (the text and the cursor stay)
 # keybind: Tmux/narada compose:insert | Up / Down | Pick a contact from the suggestions
 # keybind: Tmux/narada compose:insert | Enter / , | Add the picked contact or typed address, and stay for more
 # keybind: Tmux/narada compose:insert | Backspace | Take the last recipient off (in an empty To, Cc or Bcc)
@@ -223,7 +226,7 @@
 # keybind: Tmux/narada compose:insert | Ctrl+g | Toggle your Gmail signature under the mail
 # keybind: Tmux/narada compose:insert | Ctrl+f | Switch the account the mail is sent from
 # keybind: Tmux/narada compose:insert | PgUp / PgDn | Scroll the message you're replying to
-# keybind: Tmux/narada compose:insert | Esc | Cancel the mail (asks first once something is written)
+# keybind: Tmux/narada compose:normal | Esc / q | Close the mail while read-only (asks first once something is written)
 # keybind: Tmux/narada search:insert | Up / Down | Move between the results (Ctrl+p / Ctrl+n too)
 # keybind: Tmux/narada search:insert | Enter | Open the result, or do the action
 # keybind: Tmux/narada search:insert | Tab | Switch where it looks: here, or everywhere

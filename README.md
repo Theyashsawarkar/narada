@@ -314,7 +314,8 @@ own NORMAL, keeping your text and cursor: `h l w b e 0 $`, `j k gg G`, `x dw dd
 D cw ciw C`, `u` / `Ctrl+r`, `p`, then `i a I A o` to type again; `Enter`
 still sends, and a second `Esc` leaves the box with your text kept. `Space e e`
 there (or `Ctrl+x Ctrl+e` while typing) edits the message in `$EDITOR`. The
-compose screen's body works the same way (`Ctrl+s` sends the mail).
+compose screen works the same way (`Ctrl+s` sends the mail), and it opens
+in its NORMAL, so a mail is never changed by keys meant for the list.
 
 <p align="center">
   <img alt="Space pressed in the WhatsApp place: a menu along the bottom lists what each next key does, grouped in four columns, with the mode LEADER in the bar" src="assets/screenshots/leader.png" width="80%">
@@ -545,8 +546,12 @@ compose screen's body works the same way (`Ctrl+s` sends the mail).
 
 | Keys | What it does |
 |---|---|
+| <kbd>i</kbd> or <kbd>a</kbd> or <kbd>I</kbd> or <kbd>A</kbd> or <kbd>Enter</kbd> | Start typing in the field you're on (the compose screen opens read-only) |
+| <kbd>j</kbd> or <kbd>k</kbd> | Move to the next / previous field while read-only (in the body: a line down / up) |
+| <kbd>Esc</kbd> or <kbd>q</kbd> | Close the mail while read-only (asks first once something is written) |
 | | *While typing* |
 | <kbd>Tab</kbd> or <kbd>Shift+Tab</kbd> | Move to the next / previous field (Tab adds what you typed first) |
+| <kbd>Esc</kbd> | Stop typing: back to read-only (the text and the cursor stay) |
 | <kbd>Up</kbd> or <kbd>Down</kbd> | Pick a contact from the suggestions |
 | <kbd>Enter</kbd> or <kbd>,</kbd> | Add the picked contact or typed address, and stay for more |
 | <kbd>Backspace</kbd> | Take the last recipient off (in an empty To, Cc or Bcc) |
@@ -561,7 +566,6 @@ compose screen's body works the same way (`Ctrl+s` sends the mail).
 | <kbd>Ctrl+g</kbd> | Toggle your Gmail signature under the mail |
 | <kbd>Ctrl+f</kbd> | Switch the account the mail is sent from |
 | <kbd>PgUp</kbd> or <kbd>PgDn</kbd> | Scroll the message you're replying to |
-| <kbd>Esc</kbd> | Cancel the mail (asks first once something is written) |
 
 **Searching (/)**
 
@@ -734,7 +738,10 @@ window while it looks. Enter opens a result (a chat at that message).
 
 **Writing a mail** (`o`, `r`, `R`, `Space i f`, or `A`): a new mail takes the whole
 screen; a reply keeps the message you're answering on the left (PgUp/PgDn
-scrolls it) and your reply on the right. Type a name or part of an address
+scrolls it) and your reply on the right. It opens read-only, like every
+form here, so stray keys change nothing: `i` (or `Enter`) types in the field
+you're on, `j` / `k` move between fields, `Esc` stops typing and `Esc` again
+closes. The Ctrl keys below work either way. Type a name or part of an address
 in To and your contacts appear, best first (people you write to most, then
 people who write to you, and colleagues from your Google Workspace
 directory, which needs the People API enabled in your Cloud project); the
@@ -748,6 +755,10 @@ whole mail there and back, or set `compose = "editor"`.
 
 | Key | Compose |
 |---|---|
+| `i` / `a` / `I` / `A` / `Enter` | Start typing in the field you're on (it opens read-only) |
+| `j` / `k` | Move to the next / previous field while read-only (in the body: a line) |
+| `Esc` / `q` | Close the mail while read-only (twice once something is written) |
+| `Esc` while typing | Stop typing: back to read-only, the text and the cursor kept |
 | `Tab` / `Shift+Tab` | Move to the next / previous field (Tab adds what you typed first) |
 | `Up` / `Down` | Pick a contact from the suggestions |
 | `Enter` / `,` | Add the picked contact or typed address, and stay for more |
@@ -763,7 +774,6 @@ whole mail there and back, or set `compose = "editor"`.
 | `Ctrl+g` | Toggle your Gmail signature under the mail |
 | `Ctrl+f` | Switch the account the mail is sent from |
 | `PgUp` / `PgDn` | Scroll the message you're replying to |
-| `Esc` | Cancel the mail (twice once something is written) |
 
 **Reviewing your message** (chat written in the editor, or mail with
 `compose = "editor"`) and **approving an agent's**
@@ -1207,7 +1217,7 @@ list_style    = "panel"  # the lists: panel (rows, the picked one a card) or car
 images        = "auto" # photos in the screen: auto (kitty graphics, else coloured blocks), kitty, blocks, off
 whatsapp_per_hour = 30      # at most this many WhatsApp sends an hour
 scroll_lines  = 3           # how far Ctrl+j / Ctrl+k scroll what's open
-message_box_vim = true      # Esc while writing: the box's own NORMAL (h l w b, x dw cw, u); Esc again leaves
+message_box_vim = true      # Esc while writing: the box's own NORMAL (h l w b, x dw cw, u); Esc again leaves; compose opens in it (false: typing at once)
 ai_command    = ["claude", "-p"]   # what A, Ctrl+g, @, S and T run
 # editor      = "nvim"             # default: $VISUAL, $EDITOR, else the first one installed
 # compose     = "editor"           # write mail in the editor instead of the compose screen

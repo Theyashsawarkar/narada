@@ -303,8 +303,11 @@ var otherKeys = []keymap.Binding{
 	{Seq: "c", Desc: "Request changes to Claude's draft (shorter, warmer, in Hindi, or your own words)", Where: "aidraft"},
 	{Seq: "Left / Right", Desc: "Show the previous / next version of the draft", Where: "aidraft"},
 	{Seq: "n / Esc", Desc: "Cancel Claude's draft (nothing is sent)", Where: "aidraft"},
-	// the compose screen
+	// the compose screen (it opens read-only: its NORMAL)
+	{Seq: "i / a / I / A / Enter", Desc: "Start typing in the field you're on (the compose screen opens read-only)", Where: "compose"},
+	{Seq: "j / k", Desc: "Move to the next / previous field while read-only (in the body: a line down / up)", Where: "compose"},
 	{Seq: "Tab / Shift+Tab", Desc: "Move to the next / previous field (Tab adds what you typed first)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
+	{Seq: "Esc", Desc: "Stop typing: back to read-only (the text and the cursor stay)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Up / Down", Desc: "Pick a contact from the suggestions", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Enter / ,", Desc: "Add the picked contact or typed address, and stay for more", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Backspace", Desc: "Take the last recipient off (in an empty To, Cc or Bcc)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
@@ -319,7 +322,7 @@ var otherKeys = []keymap.Binding{
 	{Seq: "Ctrl+g", Desc: "Toggle your Gmail signature under the mail", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Ctrl+f", Desc: "Switch the account the mail is sent from", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "PgUp / PgDn", Desc: "Scroll the message you're replying to", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
-	{Seq: "Esc", Desc: "Cancel the mail (asks first once something is written)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
+	{Seq: "Esc / q", Desc: "Close the mail while read-only (asks first once something is written)", Where: "compose"},
 	// the finder (/)
 	{Seq: "Up / Down", Desc: "Move between the results (Ctrl+p / Ctrl+n too)", Where: "search", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Enter", Desc: "Open the result, or do the action", Where: "search", Modes: []vmode.Mode{vmode.Insert}},

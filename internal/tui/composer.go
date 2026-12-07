@@ -92,6 +92,7 @@ type composer struct {
 	replaceID     int64 // editing a waiting send: it's replaced on send
 	dirty         bool
 	savedAt       time.Time
+	opened        string // heads() when it opened
 }
 
 type dirMsg struct {
@@ -173,6 +174,12 @@ func (m *Model) openComposer(account, title string, out store.Outgoing, quoted s
 		c.focus = fBody
 	}
 	c.applyFocus()
+	c.opened = c.heads()
+	// forms open read-only, so stray typing changes nothing: i or Enter
+	// types in the field you're on (message_box_vim = false: typing at once)
+	if m.a.Config.BoxVim() {
+		c.readOnly()
+	}
 	m.layoutComposer()
 	if restored {
 		m.say("continuing your unsent draft · esc esc discards it")
@@ -447,8 +454,17 @@ func (c *composer) outgoing() store.Outgoing {
 	return out
 }
 
+// heads is who the mail goes to and its subject, to tell whether they
+// changed since it opened.
+func (c *composer) heads() string {
+	o := c.outgoing()
+	return strings.Join(o.To, ",") + "|" + strings.Join(o.Cc, ",") + "|" + strings.Join(o.Bcc, ",") + "|" + o.Subject
+}
+
+// empty: nothing written since it opened (a recipient or a subject you
+// added counts, so one Esc never throws them away).
 func (c *composer) empty() bool {
-	return strings.TrimSpace(c.body.Value()) == "" && len(c.files) == 0
+	return strings.TrimSpace(c.body.Value()) == "" && len(c.files) == 0 && c.heads() == c.opened
 }
 
 func (c *composer) words() int { return len(strings.Fields(c.body.Value())) }
@@ -523,6 +539,11 @@ func (m *Model) dropDraft() {
 func (m Model) composerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	c := m.comp
 	key := k.String()
+	if c.vim && c.focus <= fSubject {
+		if mm, cmd, done := m.fieldVimKey(k); done {
+			return mm, cmd
+		}
+	}
 	if c.focus == fBody && c.vim && key != "ctrl+s" && key != "ctrl+c" {
 		if k.Type == tea.KeyRunes && len(k.Runes) > 1 && !k.Paste {
 			var mm tea.Model = m
@@ -546,13 +567,14 @@ func (m Model) composerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	left := c.vimLeft
 	c.vimLeft = false
-	if key == "esc" && !left && !c.armed && c.focus == fBody && !c.vim && len(c.sugg) == 0 && m.a.Config.BoxVim() && strings.TrimSpace(c.body.Value()) != "" {
-		// the body's own NORMAL: the text and the cursor stay
-		c.vim, c.vimPend = true, ""
-		b := c.bodyText()
-		b.cur--
-		b.clampNormal()
-		c.setBodyText(b)
+	if key == "esc" && !left && !c.armed && c.focus != fFiles && !c.vim && len(c.sugg) == 0 && m.a.Config.BoxVim() {
+		// back to read-only: the text and the cursor stay
+		if c.focus == fBody {
+			b := c.bodyText()
+			b.cur--
+			c.setBodyText(b)
+		}
+		c.readOnly()
 		return m, nil
 	}
 	if key != "esc" && key != "ctrl+s" {
@@ -1125,6 +1147,9 @@ func (c *composer) setBodyText(b boxText) {
 // composeVimKey is a key in the compose body's NORMAL.
 func (m Model) composeVimKey(key string) (tea.Model, tea.Cmd) {
 	c := m.comp
+	if key != "esc" && key != "q" {
+		c.armed = false // "esc again discards" is only for the next Esc
+	}
 	switch key {
 	case "u":
 		if n := len(c.vimUndo); n > 0 {
@@ -1143,8 +1168,7 @@ func (m Model) composeVimKey(key string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "tab", "shift+tab":
-		c.vim = false
-		return m.composerKey(tea.KeyMsg{Type: map[bool]tea.KeyType{true: tea.KeyTab, false: tea.KeyShiftTab}[key == "tab"]})
+		return m.composeVimMove(map[bool]int{true: 1, false: -1}[key == "tab"])
 	}
 	b := c.bodyText()
 	before := c.body.Value()
@@ -1160,8 +1184,7 @@ func (m Model) composeVimKey(key string) (tea.Model, tea.Cmd) {
 	c.setBodyText(b)
 	switch {
 	case r.leave:
-		c.vim, c.vimLeft = false, true
-		return m.composerKey(tea.KeyMsg{Type: tea.KeyEsc}) // the compose screen's own Esc
+		return m.composeVimEsc()
 	case r.insert:
 		c.vim = false
 	case r.send:
@@ -1174,4 +1197,115 @@ func (m Model) composeVimKey(key string) (tea.Model, tea.Cmd) {
 		m.say(key + " does nothing in the body's NORMAL · i types · Esc leaves")
 	}
 	return m, nil
+}
+
+// readOnly puts the compose screen in its NORMAL on the field it's on:
+// letters move and edit (in the body) but never type.
+func (c *composer) readOnly() {
+	c.vim, c.vimPend = true, ""
+	if c.focus == fBody {
+		b := c.bodyText()
+		b.clampNormal()
+		c.setBodyText(b)
+	}
+}
+
+// composeVimEsc is Esc (or q) in the compose screen's NORMAL: the screen's
+// own Esc (closes it, asking first once something is written), staying
+// read-only if it stays open.
+func (m Model) composeVimEsc() (tea.Model, tea.Cmd) {
+	m.comp.vim, m.comp.vimLeft = false, true
+	mm, cmd := m.composerKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if x := mm.(Model); x.comp != nil && x.mode == modeCompose {
+		x.comp.readOnly()
+		return x, cmd
+	}
+	return mm, cmd
+}
+
+// composeVimMove goes to the next (1) or previous (-1) field, staying
+// read-only. What was typed in To, Cc or Bcc is added first, as Tab does.
+func (m Model) composeVimMove(step int) (tea.Model, tea.Cmd) {
+	c := m.comp
+	if c.focus <= fBcc && strings.TrimSpace(c.inputs[c.focus].Value()) != "" && !c.accept() {
+		m.say("not an address: pick a suggestion with ↑↓, or type name@domain")
+		return m, nil
+	}
+	c.move(step)
+	c.readOnly()
+	m.layoutComposer()
+	return m, nil
+}
+
+// fieldVimKey is a key in the compose screen's NORMAL on To, Cc, Bcc or
+// Subject. done is false for a key the screen handles the same either way
+// (Ctrl+s, Ctrl+b, PgUp...).
+func (m Model) fieldVimKey(k tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
+	c := m.comp
+	key := k.String()
+	if key != "esc" && key != "q" {
+		c.armed = false
+	}
+	if k.Type == tea.KeyRunes && len(k.Runes) > 1 && !k.Paste {
+		// typed fast ("ipriya"): one key at a time, the rest typed once i is
+		var mm tea.Model = m
+		var cmds []tea.Cmd
+		for i, r := range k.Runes {
+			x := mm.(Model)
+			var cmd tea.Cmd
+			if x.comp == nil || x.mode != modeCompose {
+				break
+			}
+			if !x.comp.vim {
+				mm, cmd = x.composerKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: k.Runes[i:]})
+				cmds = append(cmds, cmd)
+				break
+			}
+			mm, cmd = x.composerKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			cmds = append(cmds, cmd)
+		}
+		return mm, tea.Batch(cmds...), true
+	}
+	in := &c.subject
+	if c.focus <= fBcc {
+		in = &c.inputs[c.focus]
+	}
+	switch key {
+	case "i", "a", "enter":
+		c.vim = false
+		if key == "a" {
+			in.SetCursor(in.Position() + 1)
+		}
+	case "I":
+		c.vim = false
+		in.CursorStart()
+	case "A":
+		c.vim = false
+		in.CursorEnd()
+	case "j", "down", "tab":
+		mm, cmd := m.composeVimMove(1)
+		return mm, cmd, true
+	case "k", "up", "shift+tab":
+		mm, cmd := m.composeVimMove(-1)
+		return mm, cmd, true
+	case "h", "left":
+		in.SetCursor(max(0, in.Position()-1))
+	case "l", "right":
+		in.SetCursor(in.Position() + 1)
+	case "0", "^":
+		in.CursorStart()
+	case "$":
+		in.CursorEnd()
+	case "esc", "q":
+		mm, cmd := m.composeVimEsc()
+		return mm, cmd, true
+	default:
+		if strings.HasPrefix(key, "ctrl+") || strings.HasPrefix(key, "alt+") || key == "pgup" || key == "pgdown" {
+			return m, nil, false
+		}
+		if k.Type == tea.KeyRunes || key == "backspace" || key == "delete" || key == " " {
+			m.say("read-only · i or enter types here · j/k move · esc closes")
+		}
+	}
+	return m, nil, true
 }

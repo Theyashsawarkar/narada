@@ -446,6 +446,16 @@ func (m Model) barKeys() [][2]string {
 	case modeCommand:
 		return [][2]string{{"tab", "complete"}, {"↑", "last ones"}, {"enter", "run"}, {"esc", "cancel"}}
 	case modeCompose:
+		if m.comp != nil && m.comp.vim && m.comp.focus != fFiles {
+			keys := [][2]string{{"i/enter", "type"}, {"j/k", "field"}, {"ctrl+s", "send"}, {"esc", "close"}}
+			if m.comp.focus == fBody {
+				keys = [][2]string{{"i/a/o", "type"}, {"j/k", "line"}, {"tab", "field"}, {"ctrl+s", "send"}, {"esc", "close"}}
+			}
+			if m.comp.approveID > 0 {
+				keys[len(keys)-2], keys[len(keys)-1] = [2]string{"ctrl+s", "keep changes"}, [2]string{"esc", "back"}
+			}
+			return keys
+		}
 		if m.comp != nil && m.comp.approveID > 0 {
 			return [][2]string{{"tab", "next field"}, {"ctrl+s", "keep changes"}, {"ctrl+e", "$EDITOR"}, {"esc", "back"}}
 		}
