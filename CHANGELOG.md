@@ -2,7 +2,9 @@
 
 Newest first.
 
-## Unreleased
+## v0.15.1 -- 2026-12-07
+
+Everything in v0.15.0 (whose release build stopped on a test file left out of the repository), and Esc in the compose screen.
 
 - **The compose screen's read-only mode reaches every field.** A mail still opens ready to type; `Esc` while typing now goes to read-only in To, Cc, Bcc and Subject as in the body (the text and cursor kept), where stray keys change nothing, `i` (or `Enter`, `a`, `I`, `A`) types again, `j` / `k` move between fields (in the body, lines) and `Esc` (or `q`) closes the mail, asking first once something is written. Keys typed in a quick burst count one at a time. The Ctrl keys (`Ctrl+s` send, `Ctrl+t`, `Ctrl+o`...) work either way; `message_box_vim = false` turns read-only off.
 - **One Esc no longer throws away a mail with only recipients or a subject.** A mail counted as empty, and was discarded at the first Esc, while its body was empty; a recipient or a subject you added now counts as written, so Esc asks first (and the draft is kept on disk).
