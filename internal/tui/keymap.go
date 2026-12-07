@@ -303,8 +303,8 @@ var otherKeys = []keymap.Binding{
 	{Seq: "c", Desc: "Request changes to Claude's draft (shorter, warmer, in Hindi, or your own words)", Where: "aidraft"},
 	{Seq: "Left / Right", Desc: "Show the previous / next version of the draft", Where: "aidraft"},
 	{Seq: "n / Esc", Desc: "Cancel Claude's draft (nothing is sent)", Where: "aidraft"},
-	// the compose screen (it opens read-only: its NORMAL)
-	{Seq: "i / a / I / A / Enter", Desc: "Start typing in the field you're on (the compose screen opens read-only)", Where: "compose"},
+	// the compose screen (it opens typing; Esc: its read-only NORMAL)
+	{Seq: "i / a / I / A / Enter", Desc: "Start typing again in the field you're on (after Esc made it read-only)", Where: "compose"},
 	{Seq: "j / k", Desc: "Move to the next / previous field while read-only (in the body: a line down / up)", Where: "compose"},
 	{Seq: "Tab / Shift+Tab", Desc: "Move to the next / previous field (Tab adds what you typed first)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},
 	{Seq: "Esc", Desc: "Stop typing: back to read-only (the text and the cursor stay)", Where: "compose", Modes: []vmode.Mode{vmode.Insert}},

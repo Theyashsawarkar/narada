@@ -175,11 +175,6 @@ func (m *Model) openComposer(account, title string, out store.Outgoing, quoted s
 	}
 	c.applyFocus()
 	c.opened = c.heads()
-	// forms open read-only, so stray typing changes nothing: i or Enter
-	// types in the field you're on (message_box_vim = false: typing at once)
-	if m.a.Config.BoxVim() {
-		c.readOnly()
-	}
 	m.layoutComposer()
 	if restored {
 		m.say("continuing your unsent draft · esc esc discards it")
@@ -458,7 +453,8 @@ func (c *composer) outgoing() store.Outgoing {
 // changed since it opened.
 func (c *composer) heads() string {
 	o := c.outgoing()
-	return strings.Join(o.To, ",") + "|" + strings.Join(o.Cc, ",") + "|" + strings.Join(o.Bcc, ",") + "|" + o.Subject
+	typed := c.inputs[fTo].Value() + "|" + c.inputs[fCc].Value() + "|" + c.inputs[fBcc].Value() // half an address too
+	return strings.Join(o.To, ",") + "|" + strings.Join(o.Cc, ",") + "|" + strings.Join(o.Bcc, ",") + "|" + o.Subject + "|" + typed
 }
 
 // empty: nothing written since it opened (a recipient or a subject you
@@ -567,8 +563,8 @@ func (m Model) composerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	left := c.vimLeft
 	c.vimLeft = false
-	if key == "esc" && !left && !c.armed && c.focus != fFiles && !c.vim && len(c.sugg) == 0 && m.a.Config.BoxVim() {
-		// back to read-only: the text and the cursor stay
+	if key == "esc" && !left && !c.armed && c.focus != fFiles && !c.vim && len(c.sugg) == 0 && m.a.Config.BoxVim() && !c.empty() {
+		// back to read-only: the text and the cursor stay (an empty mail just closes)
 		if c.focus == fBody {
 			b := c.bodyText()
 			b.cur--
