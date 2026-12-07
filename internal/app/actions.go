@@ -129,16 +129,50 @@ func (a *App) MarkSpaceReadUpTo(ctx context.Context, account, space string, upto
 	if err := a.Store.SetSpaceRead(account, space, t.UnixMilli()); err != nil {
 		return err
 	}
+	// to the end of that millisecond: Chat's times have microseconds, and
+	// a read time a fraction before the newest message shown would leave
+	// it unread on the phone and the web
+	return a.sendReadTime(ctx, account, space, t.Truncate(time.Millisecond).Add(time.Millisecond-time.Microsecond))
+}
+
+// sendReadTime gives Google Chat a space's read time. It is noted first and
+// forgotten once Chat has it, so one that can't go now (the network down,
+// Chat having a bad moment) goes at the next sync, and syncs meanwhile
+// keep what you did here instead of Chat's older read time.
+func (a *App) sendReadTime(ctx context.Context, account, space string, t time.Time) error {
+	at := t.UnixNano()
+	_ = a.Store.SetChatReadPending(account, space, at)
 	c, err := a.Client(account)
 	if err != nil {
-		return err
+		return nil // goes at the next sync, once the account can be reached
 	}
 	err = c.SetReadTime(ctx, space, t)
-	if google.IsChatAppMissing(err) {
+	switch {
+	case err == nil:
+	case google.IsTransient(err) || google.IsAuthExpired(err):
+		return nil // waits for the next sync
+	case google.IsChatAppMissing(err):
 		a.ChatAppMissing.Store(true)
-		return nil // read here; Chat keeps its own state until it's set up
+		err = nil // read here; Chat keeps its own state until it's set up
 	}
+	_ = a.Store.DropChatReadPending(account, space, at)
 	return err
+}
+
+// flushChatReads sends the read times Google Chat hasn't taken yet; it
+// stops at the first that still can't go.
+func (a *App) flushChatReads(ctx context.Context, c *google.Client, account string) {
+	pending, _ := a.Store.ChatReadsPending(account)
+	for _, p := range pending {
+		err := c.SetReadTime(ctx, p.Space, time.Unix(0, p.ReadAt))
+		if err != nil && (google.IsTransient(err) || google.IsAuthExpired(err)) {
+			return
+		}
+		if google.IsChatAppMissing(err) {
+			a.ChatAppMissing.Store(true)
+		}
+		_ = a.Store.DropChatReadPending(account, p.Space, p.ReadAt)
+	}
 }
 
 // MarkSpaceUnread marks the latest message from someone else unread, here
@@ -156,16 +190,7 @@ func (a *App) MarkSpaceUnread(ctx context.Context, account, space string) error 
 		_, err := a.WhatsAppDo(ctx, whatsapp.DoUnread, space, "1", 0) // your phone shows it unread too
 		return err
 	}
-	c, err := a.Client(account)
-	if err != nil {
-		return err
-	}
-	err = c.SetReadTime(ctx, space, t)
-	if google.IsChatAppMissing(err) {
-		a.ChatAppMissing.Store(true)
-		return nil
-	}
-	return err
+	return a.sendReadTime(ctx, account, space, t)
 }
 
 // Signature is the account's Gmail signature as text: from a cache file
@@ -300,7 +325,7 @@ func (a *App) OpenConversation(ctx context.Context, account string, people, name
 		_ = a.Store.PutChatMessages(out)
 		if newest > 0 {
 			_ = a.Store.SetSpaceSynced(account, gs.Name, newest)
-			if prev, err := a.Store.Space(account, gs.Name); err == nil && prev.LastRead < newest {
+			if prev, err := a.Store.Space(account, gs.Name); err == nil && prev.LastRead < newest && !a.Store.ChatReadIsPending(account, gs.Name) {
 				_ = a.Store.ForceSpaceRead(account, gs.Name, newest) // opening it reads it
 			}
 		}

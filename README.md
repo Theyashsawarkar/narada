@@ -278,6 +278,13 @@ while the terminal has no focus, or in a tmux window or pane you aren't
 on. WhatsApp statuses are never shown as seen to the people who posted
 them.
 
+A Google Chat space marked read or unread (seen, `~`, `Space m r` / `m u`,
+several picked with `v`, `Space m R`, or by an agent) changes here at once
+and in Chat's own read state, which the phone and the web show. When Chat
+can't be reached just then (the network down, Chat having a bad moment),
+the read state waits and goes with the next sync; until it has, a sync
+keeps what you did here instead of Chat's older read state.
+
 **Mail waiting for Gmail.** A change (read, archive, star, a label, trash)
 shows at once and goes to Gmail behind it. When Gmail is busy the toast
 turns yellow ("archived · Gmail is busy, it goes by itself") and the

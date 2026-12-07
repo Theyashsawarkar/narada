@@ -781,6 +781,9 @@ func (a *App) syncChat(ctx context.Context, c *google.Client, acc store.Account)
 	if err != nil {
 		return nil, err
 	}
+	// read times marked while Chat couldn't be reached, before Chat's own
+	// are read back below
+	a.flushChatReads(ctx, c, acc.Name)
 	if me == "" {
 		// without the People API: you are the one member every DM has
 		if id := a.findMe(ctx, c, spaces); id != "" {
@@ -842,7 +845,7 @@ func (a *App) syncChat(ctx context.Context, c *google.Client, acc store.Account)
 		}
 		if known && cached.SyncedTo >= active.UnixMilli() {
 			// nothing new; but read elsewhere (the browser, the phone)?
-			if cached.LastRead < cached.LastActive {
+			if cached.LastRead < cached.LastActive && !a.Store.ChatReadIsPending(acc.Name, gs.Name) {
 				if rt, err := c.ReadTime(ctx, gs.Name); err == nil && rt.UnixMilli() > cached.LastRead {
 					_ = a.Store.ForceSpaceRead(acc.Name, gs.Name, rt.UnixMilli())
 				}
@@ -887,7 +890,9 @@ func (a *App) syncChat(ctx context.Context, c *google.Client, acc store.Account)
 			newest = active.UnixMilli()
 		}
 		_ = a.Store.SetSpaceSynced(acc.Name, gs.Name, newest)
-		if rt, err := c.ReadTime(ctx, gs.Name); err == nil && !rt.IsZero() {
+		if a.Store.ChatReadIsPending(acc.Name, gs.Name) {
+			// what you did here hasn't reached Chat yet: it stands
+		} else if rt, err := c.ReadTime(ctx, gs.Name); err == nil && !rt.IsZero() {
 			_ = a.Store.ForceSpaceRead(acc.Name, gs.Name, rt.UnixMilli())
 		} else if !known {
 			_ = a.Store.ForceSpaceRead(acc.Name, gs.Name, newest)

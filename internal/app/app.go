@@ -20,7 +20,7 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
 
-const Version = "0.15.1"
+const Version = "0.15.2"
 
 type App struct {
 	Paths  config.Paths

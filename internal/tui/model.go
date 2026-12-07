@@ -438,6 +438,9 @@ func (m *Model) markSpaces(sps []store.Space, read bool, what string) tea.Cmd {
 	}
 	a := m.a
 	return m.act(what+" marked "+map[bool]string{true: "read", false: "unread"}[read], func(ctx context.Context) error {
+		// every one is tried: one Chat refuses doesn't keep the rest unread
+		var first error
+		failed := 0
 		for _, sp := range todo {
 			var err error
 			if read {
@@ -446,10 +449,16 @@ func (m *Model) markSpaces(sps []store.Space, read bool, what string) tea.Cmd {
 				err = a.MarkSpaceUnread(ctx, sp.Account, sp.Name)
 			}
 			if err != nil {
-				return err
+				failed++
+				if first == nil {
+					first = err
+				}
 			}
 		}
-		return nil
+		if failed > 1 {
+			return fmt.Errorf("%d of %d chats: %w", failed, len(todo), first)
+		}
+		return first
 	})
 }
 

@@ -76,6 +76,11 @@ behaviour only through the `@narada-*` options and config.toml.
   nothing under a popup or in an unfocused terminal or hidden tmux pane.
   An action that removes or brings back rows must leave `userMoved` false
   (see `Model.run`). WhatsApp statuses are never marked seen.
+- A Google Chat read time goes to Chat only through `App.sendReadTime`
+  (noted in `chat_read_pending` first, sent again at each sync while Chat
+  can't take it; a sync never reads Chat's read time back over one still
+  pending). Chat's times have microseconds: a read time up to a message
+  covers its whole millisecond.
 - Gmail's untrash doesn't put mail back in the inbox: untrash is untrash
   plus the INBOX label. The fake Google behaves like Gmail; when Google's
   documentation and the fake disagree, fix the fake.
