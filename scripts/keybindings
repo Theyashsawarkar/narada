@@ -208,7 +208,7 @@
 # keybind: Tmux/narada aidraft:normal | c | Request changes to Claude's draft (shorter, warmer, in Hindi, or your own words)
 # keybind: Tmux/narada aidraft:normal | Left / Right | Show the previous / next version of the draft
 # keybind: Tmux/narada aidraft:normal | n / Esc | Cancel Claude's draft (nothing is sent)
-# keybind: Tmux/narada compose:normal | i / a / I / A / Enter | Start typing in the field you're on (the compose screen opens read-only)
+# keybind: Tmux/narada compose:normal | i / a / I / A / Enter | Start typing again in the field you're on (after Esc made it read-only)
 # keybind: Tmux/narada compose:normal | j / k | Move to the next / previous field while read-only (in the body: a line down / up)
 # keybind: Tmux/narada compose:insert | Tab / Shift+Tab | Move to the next / previous field (Tab adds what you typed first)
 # keybind: Tmux/narada compose:insert | Esc | Stop typing: back to read-only (the text and the cursor stay)
