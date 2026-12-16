@@ -10,3 +10,22 @@ shloka = "अश्वत्थः सर्ववृक्षाणां द�
 shloka_meaning = "Among trees I am the sacred fig; among divine sages, Nārada."
 shloka_source = "Bhagavad Gītā 10.26"
 demo = "site/try.html"  # docs/try.html: the screen in the browser, on made-up data
+
+# the home page (scripts/build-site.py): the pitch and three ideas
+lead = "Mail and chat, without the browser tab."
+more = "narada keeps a local copy of your Gmail, Google Chat and WhatsApp, puts the unread counts in your tmux status line and opens the full screen with `prefix e`. You write in your own editor, nothing goes out without you, and an AI agent can read and draft for you."
+
+[[ideas]]
+title = "Opens instantly, works offline"
+text = "A local copy, kept in sync in the background."
+icon = "bolt"
+
+[[ideas]]
+title = "Nothing goes out without you"
+text = "Every send waits for your yes."
+icon = "shield"
+
+[[ideas]]
+title = "An agent can help"
+text = "It can read, search and draft your mail and chats."
+icon = "agent"
