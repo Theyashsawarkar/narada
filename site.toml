@@ -14,6 +14,7 @@ demo = "site/try.html"  # docs/try.html: the screen in the browser, on made-up d
 # the home page (scripts/build-site.py): the pitch and three ideas
 lead = "Mail and chat, without the browser tab."
 more = "narada keeps a local copy of your Gmail, Google Chat and WhatsApp, puts the unread counts in your tmux status line and opens the full screen with `prefix e`. You write in your own editor, nothing goes out without you, and an AI agent can read and draft for you."
+still = "assets/tour/still.webp"   # on M82, demo data (until its tour is made)
 
 [[ideas]]
 title = "Opens instantly, works offline"
