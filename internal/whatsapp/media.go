@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdmime "mime"
 	"net/http"
 	"os"
 	"os/exec"
@@ -141,7 +142,32 @@ func sniff(path string) (string, int64, error) {
 	}
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
-	return http.DetectContentType(head[:n]), st.Size(), nil
+	return refineMime(http.DetectContentType(head[:n]), path), st.Size(), nil
+}
+
+// officeMime: Go's own table lacks these and /etc/mime.types isn't on every machine.
+var officeMime = map[string]string{
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".xls":  "application/vnd.ms-excel",
+	".doc":  "application/msword",
+	".csv":  "text/csv",
+}
+
+// refineMime trusts the extension when sniffing only finds a container: an .xlsx, .docx or
+// .pptx is a zip inside, and sent as application/zip WhatsApp offers to open it in a browser.
+func refineMime(sniffed, path string) string {
+	generic := sniffed == "application/zip" || sniffed == "application/octet-stream" || strings.HasPrefix(sniffed, "text/plain")
+	ext := strings.ToLower(filepath.Ext(path))
+	byExt := officeMime[ext]
+	if byExt == "" {
+		byExt = stdmime.TypeByExtension(ext)
+	}
+	if generic && byExt != "" {
+		return byExt
+	}
+	return sniffed
 }
 
 // SendFile sends a file to chat with an optional caption; quote is the
