@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,6 +71,7 @@ type setup struct {
 	done     int
 	total    int
 	progress chan [2]int
+	back     *Model // opened from the screen (add or re-sign an account): q goes back to it
 }
 
 type signURLMsg string
@@ -87,6 +90,38 @@ func newSetup(a *app.App, launch string) setup {
 		s.sugg = completions("~/")
 	}
 	return s
+}
+
+// newAddAccount opens the sign-in from the screen: a new account (name
+// "") or one Google signed out of. Esc goes back to the screen.
+func newAddAccount(m Model, name string) setup {
+	s := newSetup(m.a, m.launch)
+	s.back, s.w, s.h = &m, m.w, m.h
+	if acc, err := m.a.Store.Account(name); name != "" && err == nil {
+		s.name, s.chat = name, acc.Chat
+	} else if name != "" {
+		s.name = name
+	} else if !slices.Contains(m.accounts, "personal") {
+		s.name, s.chat = "personal", false
+	} else {
+		for i := 2; slices.Contains(m.accounts, s.name); i++ {
+			s.name = "account" + strconv.Itoa(i)
+		}
+	}
+	if s.step == stepAccount {
+		s.client = describeClient(m.a.Paths.AccountClientFile(s.name))
+	}
+	return s
+}
+
+// leave quits the first-run setup, or goes back to the screen it came from.
+func (s setup) leave() (tea.Model, tea.Cmd) {
+	if s.back == nil {
+		return s, tea.Quit
+	}
+	m := *s.back
+	m.say("no account added")
+	return m, nil
 }
 
 func (s setup) Init() tea.Cmd { return nil }
@@ -207,12 +242,16 @@ func (s *setup) install(b []byte, from string) {
 		s.err = "That's an API key. narada needs an OAuth client: Credentials → Create credentials → OAuth client ID → Desktop app."
 		return
 	}
-	if err := s.a.InstallClient(b); err != nil {
+	acc := ""
+	if s.back != nil {
+		acc = s.name // from the screen: the client is this account's own
+	}
+	if err := s.a.InstallAccountClient(acc, b); err != nil {
 		s.err = from + ": " + err.Error()
 		return
 	}
 	s.err, s.note = "", ""
-	s.client = describeClient(s.a.Paths.ClientFile())
+	s.client = describeClient(s.a.Paths.AccountClientFile(acc))
 	s.step, s.in, s.input, s.sugg = stepAccount, inNone, nil, nil
 }
 
@@ -267,6 +306,13 @@ func (s setup) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case firstSyncMsg:
 		m := New(s.a, s.launch)
 		m.w, m.h = s.w, s.h
+		if s.back != nil {
+			if i := slices.Index(m.accounts, s.name); i >= 0 {
+				m.acct = i // show the account just signed in
+				m.reload()
+			}
+			m.say("signed in " + s.name + " · Space g a switches accounts")
+		}
 		if msg.err != nil {
 			m.setErr("first sync: " + msg.err.Error())
 		}
@@ -331,6 +377,9 @@ func (s setup) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			s.guide = !s.guide
 			return s, nil
 		case "ctrl+d":
+			if s.back != nil {
+				return s, nil
+			}
 			demoWanted = true
 			return s, tea.Quit
 		}
@@ -341,7 +390,7 @@ func (s setup) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch s.step {
 	case stepClient:
 		if key == "q" || key == "esc" {
-			return s, tea.Quit
+			return s.leave()
 		}
 		s.in = inPath
 	case stepAccount:
@@ -361,7 +410,7 @@ func (s setup) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			s.step, s.err, s.note, s.in, s.input = stepClient, "", "", inPath, []rune("~/")
 			s.sugg = completions("~/")
 		case "q", "esc":
-			return s, tea.Quit
+			return s.leave()
 		}
 	case stepSigning:
 		switch key {
@@ -415,7 +464,7 @@ func (s setup) inputKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyEsc:
 		switch s.in {
 		case inPath:
-			return s, tea.Quit
+			return s.leave()
 		case inID, inSecret:
 			s.in, s.input, s.err = inPath, []rune("~/"), ""
 			s.sugg = completions("~/")
@@ -589,7 +638,7 @@ func (s setup) View() string {
 			kind = "personal Gmail: mail only (Chat's API needs Workspace)"
 		}
 		ok := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(st.c.Green)).Width(inner-2).Padding(0, 1).
-			Render(st.green.Render("✓ ") + st.text.Render(firstNonEmpty(s.client, "OAuth client")) + st.muted.Render(" · saved to "+tildePath(s.a.Paths.ClientFile())))
+			Render(st.green.Render("✓ ") + st.text.Render(firstNonEmpty(s.client, "OAuth client")) + st.muted.Render(" · "+tildePath(s.a.Paths.AccountClientFile(s.name))))
 		b = append(b, strings.Split(ok, "\n")...)
 		b = append(b, "", st.bold.Render("Sign in a Google account"), "",
 			"  "+st.muted.Render("name  ")+st.bold.Render(s.name),
@@ -598,7 +647,7 @@ func (s setup) View() string {
 			b = append(b, field("name", string(s.input))...)
 		}
 		b = append(b, kc("⏎", "sign in with Google (opens your browser)")+"  "+kc("n", "rename"),
-			kc("tab", "work ↔ personal Gmail")+"  "+kc("c", "another client file")+"  "+kc("q", "quit"))
+			kc("tab", "work ↔ personal Gmail")+"  "+kc("c", "another client file")+"  "+kc("q", quitWord(s.back != nil)))
 	case stepSigning:
 		b = append(b, st.bold.Render("Waiting for you to sign in to Google in your browser…"), "")
 		if s.url != "" {
@@ -646,4 +695,11 @@ func wrapIndent(style lipgloss.Style, text string, w int, indent string) []strin
 		out = append(out, style.Render(l))
 	}
 	return out
+}
+
+func quitWord(fromScreen bool) string {
+	if fromScreen {
+		return "back"
+	}
+	return "quit"
 }

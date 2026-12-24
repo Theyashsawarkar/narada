@@ -76,8 +76,8 @@ func (m Model) queueParts() (parts [][2]string) {
 	}
 	if m.signInAcc != "" {
 		// it waits for you, not for Gmail: say what to do
-		parts = append(parts, [2]string{s.red.Render("! signed out of " + m.signInAcc + " · run narada auth add " + m.signInAcc),
-			s.red.Render("! signed out · narada auth add")})
+		parts = append(parts, [2]string{s.red.Render("! signed out of " + m.signInAcc + " · Space g A signs it in again"),
+			s.red.Render("! signed out · Space g A")})
 	} else if m.syncErr != "" {
 		parts = append(parts, [2]string{s.red.Render("! " + ansi.Truncate(m.syncErr, 60, "…")), s.red.Render("! sync · narada doctor")})
 	}
@@ -138,7 +138,7 @@ func (m Model) queueBar(room int) string {
 func (m Model) queueUrgent() string {
 	switch {
 	case m.signInAcc != "":
-		return m.styles.red.Render("! signed out · narada auth add " + m.signInAcc)
+		return m.styles.red.Render("! signed out · Space g A")
 	case m.refusedN > 0:
 		return m.styles.red.Render(fmt.Sprintf("! %d refused · :queue", m.refusedN))
 	case m.syncErr != "":

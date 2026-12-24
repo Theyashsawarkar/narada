@@ -143,6 +143,7 @@
 # keybind: Tmux/narada wa:normal | Space g t | Go to the WhatsApp statuses
 # keybind: Tmux/narada wa:normal | Space g r | Go to the archived WhatsApp chats
 # keybind: Tmux/narada:normal | Space g a | Switch account (all, then each)
+# keybind: Tmux/narada:normal | Space g A | Add a Google account (sign in with your browser)
 # keybind: Tmux/narada:normal | Space m s | Toggle the star on the thread or picked message
 # keybind: Tmux/narada mail:normal | Space m l | Toggle a label on the thread (add or remove one)
 # keybind: Tmux/narada chat:normal | Space m p | Toggle the chat pinned on top (WhatsApp: on your phone too; picking: the message)

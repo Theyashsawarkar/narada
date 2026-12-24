@@ -201,6 +201,7 @@ var normalKeys = []keymap.Binding{
 	{Seq: "Space g t", Act: "go.status", Desc: "Go to the WhatsApp statuses", Where: inWA},
 	{Seq: "Space g r", Act: "go.archived", Desc: "Go to the archived WhatsApp chats", Where: inWA},
 	{Seq: "Space g a", Act: "account", Desc: "Switch account (all, then each)"},
+	{Seq: "Space g A", Act: "account.add", Desc: "Add a Google account (sign in with your browser)"},
 	{Seq: "Space m s", Act: "star", Desc: "Toggle the star on the thread or picked message"},
 	{Seq: "Space m l", Act: "label", Desc: "Toggle a label on the thread (add or remove one)", Where: inMail},
 	{Seq: "Space m p", Act: "pin", Desc: "Toggle the chat pinned on top (WhatsApp: on your phone too; picking: the message)", Where: "chat wa"},

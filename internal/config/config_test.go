@@ -35,3 +35,20 @@ func TestDurationTyposDontStopNarada(t *testing.T) {
 		t.Fatalf("warnings: %q", c.Warnings)
 	}
 }
+
+func TestAccountClientFile(t *testing.T) {
+	p := Paths{Config: t.TempDir()}
+	if got := p.AccountClientFile("personal"); got != p.ClientFile() {
+		t.Fatalf("no own client: got %s, want the shared %s", got, p.ClientFile())
+	}
+	own := filepath.Join(p.Config, "client-personal.json")
+	if err := os.WriteFile(own, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.AccountClientFile("personal"); got != own {
+		t.Fatalf("own client: got %s, want %s", got, own)
+	}
+	if got := p.AccountClientFile("work"); got != p.ClientFile() {
+		t.Fatalf("other account: got %s, want the shared client", got)
+	}
+}

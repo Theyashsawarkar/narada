@@ -414,7 +414,7 @@ func (m *Model) nextUnread(step int, open bool) (tea.Model, tea.Cmd) {
 // nextAccount switches between your Google accounts (all, then each).
 func (m *Model) nextAccount() (tea.Model, tea.Cmd) {
 	if len(m.accounts) < 2 {
-		m.say("only one account (narada auth add <name> adds another)")
+		m.say("only one account (Space g A adds another)")
 		return *m, nil
 	}
 	m.acct++

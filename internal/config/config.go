@@ -54,8 +54,21 @@ func (p Paths) Ensure() error {
 
 func (p Paths) ConfigFile() string { return filepath.Join(p.Config, "config.toml") }
 func (p Paths) ClientFile() string { return filepath.Join(p.Config, "client.json") }
-func (p Paths) DB() string         { return filepath.Join(p.Data, "cache.db") }
-func (p Paths) AgentLog() string   { return filepath.Join(p.State, "agent.log") }
+
+// AccountClientFile is the OAuth client an account signs in with: its own
+// client-<account>.json when one is installed (e.g. a personal Gmail on a
+// personal Cloud project), else the shared client.json.
+func (p Paths) AccountClientFile(account string) string {
+	if account != "" {
+		f := filepath.Join(p.Config, "client-"+account+".json")
+		if _, err := os.Stat(f); err == nil {
+			return f
+		}
+	}
+	return p.ClientFile()
+}
+func (p Paths) DB() string       { return filepath.Join(p.Data, "cache.db") }
+func (p Paths) AgentLog() string { return filepath.Join(p.State, "agent.log") }
 
 // Send policies for messages an agent asks to send.
 const (

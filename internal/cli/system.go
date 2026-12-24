@@ -35,17 +35,27 @@ func auth(a *app.App, args []string) error {
 	}
 	switch args[0] {
 	case "setup":
-		if len(args) != 2 {
-			return usageError("auth setup <client.json>: the Desktop app OAuth client from the Cloud console")
-		}
-		b, err := os.ReadFile(args[1])
+		fs := flags("narada auth setup", "narada auth setup <client.json> [--account NAME]\n\nInstalls the Desktop app OAuth client from the Cloud console. --account NAME\ninstalls it for that account only (e.g. a personal Gmail on a personal\nCloud project); the others keep the shared client.")
+		account := fs.String("account", "", "install for this account only")
+		pos, err := parse(fs, args[1:])
 		if err != nil {
 			return err
 		}
-		if err := a.InstallClient(b); err != nil {
-			return fmt.Errorf("%s: %w", args[1], err)
+		if len(pos) != 1 {
+			return usageError("auth setup <client.json> [--account NAME]: the Desktop app OAuth client from the Cloud console")
 		}
-		fmt.Printf("OAuth client saved to %s.\nNext: narada auth add work\n", a.Paths.ClientFile())
+		b, err := os.ReadFile(pos[0])
+		if err != nil {
+			return err
+		}
+		if err := a.InstallAccountClient(*account, b); err != nil {
+			return fmt.Errorf("%s: %w", pos[0], err)
+		}
+		next := "narada auth add work"
+		if *account != "" {
+			next = "narada auth add " + *account
+		}
+		fmt.Printf("OAuth client saved to %s.\nNext: %s\n", a.Paths.AccountClientFile(*account), next)
 		return nil
 	case "add", "login":
 		fs := flags("narada auth add", "narada auth add <name> [--email you@company.com] [--no-chat]\n\nSigns in a Google account in your browser. --no-chat for a personal Gmail\n(Google Chat's API needs a Workspace account).")

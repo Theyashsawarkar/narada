@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"regexp"
 
 	"github.com/Theyashsawarkar/narada/internal/google"
@@ -27,10 +28,24 @@ func (a *App) HasClient() bool {
 
 // InstallClient checks an OAuth client JSON and saves it as client.json.
 func (a *App) InstallClient(data []byte) error {
+	return a.InstallAccountClient("", data)
+}
+
+// InstallAccountClient saves an OAuth client for one account only
+// (client-<account>.json); "" is the shared client.json. It returns the
+// path it wrote via Paths.AccountClientFile.
+func (a *App) InstallAccountClient(account string, data []byte) error {
 	if _, err := google.ParseClient(data, nil); err != nil {
 		return err
 	}
-	return os.WriteFile(a.Paths.ClientFile(), data, 0o600)
+	path := a.Paths.ClientFile()
+	if account != "" {
+		if !validName.MatchString(account) {
+			return errors.New("an account name is one word of letters, digits, - or _, like work or personal")
+		}
+		path = filepath.Join(a.Paths.Config, "client-"+account+".json")
+	}
+	return os.WriteFile(path, data, 0o600)
 }
 
 // SignIn signs an account in through the browser and adds it. say gets
@@ -40,7 +55,7 @@ func (a *App) SignIn(ctx context.Context, name, email string, chat bool, say fun
 		return errors.New("an account name is one word of letters, digits, - or _, like work or personal")
 	}
 	if google.FakeURL() == "" {
-		conf, err := google.LoadClient(a.Paths.ClientFile(), google.Scopes(chat))
+		conf, err := google.LoadClient(a.Paths.AccountClientFile(name), google.Scopes(chat))
 		if err != nil {
 			return err
 		}

@@ -69,6 +69,7 @@ var shortCommands = []command{
 	{name: "go", args: "<section>", desc: "Go to a section of this place (Unread, Inbox, Sent…)", argList: sectionNames, run: runGo},
 	{name: "chat", args: "<chat>", desc: "Open a chat by its name", argList: chatNames, run: runChat},
 	{name: "account", args: "<account>", act: "account", argList: func(m Model) []string { return append([]string{"all"}, m.accounts...) }, run: runAccount},
+	{name: "signin", args: "[account]", desc: "Sign in a Google account: a new one, or one Google signed out of", argList: func(m Model) []string { return m.accounts }, run: runSignIn},
 	{name: "sync", act: "sync"},
 	{name: "older", act: "older"},
 	{name: "summary", act: "ai.summary"},
@@ -677,6 +678,14 @@ func runAccount(m Model, arg string, _ int) (tea.Model, tea.Cmd) {
 	m.reload()
 	m.say("account " + arg)
 	return m, nil
+}
+
+func runSignIn(m Model, arg string, _ int) (tea.Model, tea.Cmd) {
+	if m.launch == "demo" {
+		m.say("the demo has made-up accounts; run narada to add yours")
+		return m, nil
+	}
+	return newAddAccount(m, firstNonEmpty(arg, m.signInAcc)), nil
 }
 
 func runHelp(m Model, arg string, _ int) (tea.Model, tea.Cmd) {

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Privacy policy · narada</title>
+<meta name="description" content="Gmail, Google Chat and WhatsApp without leaving the terminal, with an agent that can read, draft and send for you.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Privacy policy · narada">
+<meta property="og:description" content="Gmail, Google Chat and WhatsApp without leaving the terminal, with an agent that can read, draft and send for you.">
+<meta property="og:image" content="https://narada.theyashsawarkar.dev/assets/tour/poster.webp">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/tiro-vayu.woff2" as="font" type="font/woff2" crossorigin>
+<script>/* the page waits, hidden, for its fonts (home.js then adds "ready"); if that never comes, show it anyway */
+document.documentElement.classList.add("js");setTimeout(function(){document.documentElement.classList.add("ready")},2500)</script>
+<link rel="stylesheet" href="assets/alankara/dock.css">
+<link rel="stylesheet" href="assets/home.css">
+<script src="assets/alankara/dock.js" defer></script>
+<script src="assets/home.js" defer></script>
+</head>
+<body id="top">
+<canvas class="breeze" aria-hidden="true"></canvas>
+<header class="doc-head wrap">
+  <a class="brand" href="index.html" aria-label="narada, home"><img class="logo tile" src="assets/logo.svg" alt="" width="56" height="56"><span aria-hidden="true">narada</span></a>
+  <h1>Privacy policy</h1>
+  
+</header>
+<main class="doc wrap">
+  
+  <article class="prose"><p><em>Last updated: 24 December 2026</em></p>
+<p>narada is a free, open-source mail and chat client that runs on your own computer. It is made by Yash Sawarkar (theyashsawarkar@gmail.com). This page says what narada does with your data, in particular the data it gets from your Google account.</p>
+<h2 id="the-short-version"><a class="anchor" href="#the-short-version">#</a>The short version</h2>
+<ul><li>narada runs on your computer. <strong>There is no narada server</strong>: your mail, chats and sign-in never pass through anything run by the developer.</li><li>narada talks only to Google (Gmail, Google Chat, People) and, if you link it, WhatsApp, directly from your computer.</li><li>Nothing is sold, shared, used for advertising, or used to train AI models.</li><li>No analytics, no tracking, no crash reports leave your computer.</li></ul>
+<h2 id="what-narada-reads-from-google-and-why"><a class="anchor" href="#what-narada-reads-from-google-and-why">#</a>What narada reads from Google, and why</h2>
+<p>When you sign in, you allow narada to use these Google APIs on your behalf:</p>
+<div class="table"><table><thead><tr><th>Permission</th><th>What narada does with it</th></tr></thead><tbody><tr><td>Gmail (<code>gmail.modify</code>)</td><td>Shows your mail, lets you search, read, write, reply, send, label, archive, trash and mark it read, the things you ask for in the app</td></tr><tr><td>Google Chat (work accounts only)</td><td>Shows your chats and spaces and sends the messages you write</td></tr><tr><td>Your basic profile and contacts (People API)</td><td>Shows names instead of bare addresses, and completes addresses you have written to before</td></tr></tbody></table></div>
+<p>narada uses this data only to show it to you and to do what you ask in the app. It does not read your data for any other purpose.</p>
+<h2 id="where-your-data-is-kept"><a class="anchor" href="#where-your-data-is-kept">#</a>Where your data is kept</h2>
+<ul><li><strong>A local copy</strong> of your mail and chats is kept on your computer, in <code>~/.local/share/narada/</code>, so the app opens instantly and works offline. Only you (your computer user) can read it.</li><li><strong>Your sign-in</strong> (a Google refresh token) is kept in your system keyring, or, where there is none, in a file only your user can read.</li><li>Nothing is copied anywhere else.</li></ul>
+<p>To delete everything: run <code>narada auth remove &lt;account&gt;</code> for each account (this signs narada out), delete <code>~/.local/share/narada/</code>, and remove narada from <a href="https://myaccount.google.com/permissions">your Google account's connected apps</a>.</p>
+<h2 id="ai-features"><a class="anchor" href="#ai-features">#</a>AI features</h2>
+<p>narada can ask an AI assistant to summarise mail or draft a reply. This only happens <strong>when you ask for it</strong> (for example the "write with Claude" key), and only the messages needed for that request are sent, from your computer, to the AI program you configured (by default the Claude Code command-line tool you installed and signed in to yourself; its own privacy policy applies). The developer never receives this data. Data from Google is not used to develop, improve or train any AI or machine-learning model.</p>
+<h2 id="sharing"><a class="anchor" href="#sharing">#</a>Sharing</h2>
+<p>narada does not sell, rent, transfer or share your data with anyone. The only places your data goes are the ones you send it to: Google, when you send mail or chat; WhatsApp, when you send a message; and the AI program, when you ask it for help.</p>
+<h2 id="google-api-services-user-data-policy"><a class="anchor" href="#google-api-services-user-data-policy">#</a>Google API Services User Data Policy</h2>
+<p>narada's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+<h2 id="children"><a class="anchor" href="#children">#</a>Children</h2>
+<p>narada is not meant for children under 13 and does not knowingly collect data from them.</p>
+<h2 id="changes"><a class="anchor" href="#changes">#</a>Changes</h2>
+<p>Changes to this policy are published on this page and in the project's history on <a href="https://github.com/Theyashsawarkar/narada">GitHub</a>.</p>
+<h2 id="contact"><a class="anchor" href="#contact">#</a>Contact</h2>
+<p>Questions or requests: theyashsawarkar@gmail.com, or <a href="https://github.com/Theyashsawarkar/narada/issues">open an issue</a>.</p></article>
+</main>
+<footer class="signoff">
+  <p class="sig">— Yash</p>
+  <p class="note">Thanks for looking. narada is one of the tools I use every day in Vayu, and it's free and open source: use it on its own, or with the whole desktop.</p>
+  <div class="row">
+    <span class="small">© 2026 · <a href="https://theyashsawarkar.dev/">Yash Sawarkar</a> · part of <a href="https://vayu.theyashsawarkar.dev/">Vayu</a> · MIT licence</span>
+    <nav class="links" aria-label="Project">
+      <a class="fl gh" href="https://github.com/Theyashsawarkar/narada" aria-label="GitHub"><span class="ic"><svg class="" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg></span><span class="lb" aria-hidden="true"><span class="t">GitHub</span></span></a>
+      <a class="fl rel" href="https://github.com/Theyashsawarkar/narada/releases" aria-label="Releases"><span class="ic"><svg class="" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.6V4.5a1 1 0 0 1 1-1h8.1a1 1 0 0 1 .7.3l7.2 7.2a1 1 0 0 1 0 1.4l-8.1 8.1a1 1 0 0 1-1.4 0l-7.2-7.2a1 1 0 0 1-.3-.7Z"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/></svg></span><span class="lb" aria-hidden="true"><span class="t">Releases</span></span></a>
+      <a class="fl bug" href="https://github.com/Theyashsawarkar/narada/issues" aria-label="Report a problem"><span class="ic"><svg class="" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6.5V5a4 4 0 0 1 8 0v1.5"/><rect x="6" y="6.5" width="12" height="13" rx="6"/><path d="M12 11v8.5M3 12h3M18 12h3M4 7l2.5 1.5M20 7l-2.5 1.5M4 18l2.5-1.5M20 18l-2.5-1.5"/></svg></span><span class="lb" aria-hidden="true"><span class="t">Report a problem</span></span></a>
+    </nav>
+  </div>
+</footer>
+<nav class="dock" aria-label="Sections">
+  <a class="home on" aria-current="page" href="index.html#top" aria-label="narada, to the top"><img src="assets/logo.svg" alt="" width="34" height="34"></a>
+  <div class="tabs">
+    <a href="index.html"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="M10 9.5v5l4.5-2.5Z" fill="currentColor"/></svg><span class="lb">Home</span></a>
+    <a href="guide.html"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5c3-1.3 6.2-1.3 9.5.8 3.3-2.1 6.5-2.1 9.5-.8v13c-3-1.3-6.2-1.3-9.5.8-3.3-2.1-6.5-2.1-9.5-.8Z"/><path d="M12 6.3v13"/></svg><span class="lb">Guide</span></a>
+    <a href="changelog.html"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.6V4.5a1 1 0 0 1 1-1h8.1a1 1 0 0 1 .7.3l7.2 7.2a1 1 0 0 1 0 1.4l-8.1 8.1a1 1 0 0 1-1.4 0l-7.2-7.2a1 1 0 0 1-.3-.7Z"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/></svg><span class="lb">Changelog</span></a>
+    <a href="adr/index.html"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h8l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1-1.5Z"/><path d="M14 3.5V8h4M8.5 12.5h7M8.5 16h5"/></svg><span class="lb">Decisions</span></a>
+    <a href="https://github.com/Theyashsawarkar/narada"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span class="lb">GitHub</span></a>
+  </div>
+</nav>
+</body>
+</html>
