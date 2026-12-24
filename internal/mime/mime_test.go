@@ -136,3 +136,33 @@ func TestClean(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// English words stay plain (Gmail shows a space where an encoded word is
+// cut between ASCII letters: "FacultyDek ho"), every subject decodes back
+// exactly, and no line is longer than mail allows.
+func TestEncodeHeaderKeepsEnglishWordsWhole(t *testing.T) {
+	dec := new(stdmime.WordDecoder)
+	for _, s := range []string{
+		"Freelance Full-Stack Developer – FacultyDekho Lecture Marketplace",
+		"नमस्ते दुनिया यह एक बहुत लंबा हिंदी विषय है जो कई शब्दों में बँटेगा और फिर भी सही आएगा",
+		"Re: मीटिंग at 5pm – कल confirm करना, thanks!",
+		"Plain ASCII subject stays as it is",
+		"emoji 🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉 party",
+	} {
+		enc := EncodeHeader(s)
+		got, err := dec.DecodeHeader(strings.ReplaceAll(enc, "\r\n ", " "))
+		if err != nil || got != s {
+			t.Fatalf("%q: encoded %q decodes to %q (%v)", s, enc, got, err)
+		}
+		for _, line := range strings.Split("Subject: "+enc, "\r\n") {
+			if len(line) > 78 {
+				t.Fatalf("%q: line of %d characters: %q", s, len(line), line)
+			}
+		}
+		for _, w := range strings.Fields(s) {
+			if isASCII(w) && !strings.Contains(enc, w) {
+				t.Fatalf("%q: the English word %q was encoded: %q", s, w, enc)
+			}
+		}
+	}
+}

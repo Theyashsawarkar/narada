@@ -430,33 +430,75 @@ func QuoteHTML(body, quoted string) string {
 }
 
 // EncodeHeader encodes a header value for mail: as it is when it is plain
-// ASCII, else as UTF-8 "B" encoded words of at most 75 characters, folded
-// onto lines of their own (RFC 2047), so a long Hindi subject never makes
-// a line longer than mail allows.
+// ASCII; else its plain-ASCII words stay as they are and only the runs of
+// other words become UTF-8 "B" encoded words (RFC 2047) of at most 75
+// characters, and the line is folded at spaces, so no line is longer than
+// mail allows. Gmail shows a space where an encoded word that ends in ASCII
+// letters is cut ("FacultyDek ho"), so English words are never encoded.
 func EncodeHeader(v string) string {
-	ascii := true
-	for i := 0; i < len(v); i++ {
-		if v[i] >= 0x80 || v[i] < 0x20 && v[i] != '\t' {
-			ascii = false
-			break
-		}
-	}
-	if ascii {
+	if isASCII(v) {
 		return v
 	}
-	var words []string
-	var chunk []byte
-	for _, r := range v {
-		var buf [4]byte
-		n := utf8.EncodeRune(buf[:], r)
-		if len(chunk)+n > 45 { // 45 bytes: 60 base64 characters, 72 with the wrapping
-			words = append(words, stdmime.BEncoding.Encode("utf-8", string(chunk)))
-			chunk = chunk[:0]
+	// pieces: plain words, and encoded words (a run of non-ASCII words,
+	// cut into chunks); glue[i] says what goes before piece i: a space
+	// between words, nothing between chunks of one run (the fold's space
+	// between encoded words is not part of the text)
+	var pieces []string
+	var space []bool
+	words := strings.Split(v, " ")
+	for i := 0; i < len(words); {
+		if isASCII(words[i]) {
+			pieces, space = append(pieces, words[i]), append(space, i > 0)
+			i++
+			continue
 		}
-		chunk = append(chunk, buf[:n]...)
+		j := i
+		for j < len(words) && (!isASCII(words[j]) || words[j] == "") { // a run keeps its double and trailing spaces
+			j++
+		}
+		run := strings.Join(words[i:j], " ")
+		var chunk []byte
+		first := true
+		flush := func() {
+			pieces, space = append(pieces, stdmime.BEncoding.Encode("utf-8", string(chunk))), append(space, first && i > 0)
+			chunk, first = chunk[:0], false
+		}
+		for _, r := range run {
+			var buf [4]byte
+			n := utf8.EncodeRune(buf[:], r)
+			if len(chunk)+n > 42 { // 42 bytes: 56 base64 characters, 68 with the wrapping, 77 after "Subject: "
+				flush()
+			}
+			chunk = append(chunk, buf[:n]...)
+		}
+		flush()
+		i = j
 	}
-	if len(chunk) > 0 {
-		words = append(words, stdmime.BEncoding.Encode("utf-8", string(chunk)))
+	var b strings.Builder
+	line := len("Subject: ")
+	for i, p := range pieces {
+		if i > 0 {
+			if line+1+len(p) > 76 || !space[i] {
+				// fold: a space between words survives unfolding; between
+				// two chunks of a run it is dropped (both encoded words)
+				b.WriteString("\r\n ")
+				line = 1
+			} else {
+				b.WriteByte(' ')
+				line++
+			}
+		}
+		b.WriteString(p)
+		line += len(p)
 	}
-	return strings.Join(words, "\r\n ")
+	return b.String()
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 || s[i] < 0x20 && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
 }

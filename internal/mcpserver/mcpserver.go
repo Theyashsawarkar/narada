@@ -5,6 +5,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -377,7 +378,7 @@ func sendAt(out *store.Outgoing, when string) error {
 func preview(out store.Outgoing) string {
 	files := ""
 	for _, f := range out.Files {
-		files += "\nAttached: " + f.Name
+		files += "\nAttached: " + cmp.Or(f.Name, filepath.Base(f.Source)) // an agent's file has only its path
 	}
 	return fmt.Sprintf("To: %s\nCc: %s\nSubject: %s%s\n\n%s", strings.Join(out.To, ", "), strings.Join(out.Cc, ", "), out.Subject, files, oneLine(out.Body, 400))
 }
