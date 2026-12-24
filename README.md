@@ -83,12 +83,14 @@ tell Claude "read today's mails" or "mail Priya that Thursday is fine".
 - **WhatsApp too**: link it like WhatsApp Web (scan a QR code) and your
   chats get a third tab, a status-line count and agent tools. See
   [WhatsApp](#whatsapp) for what that means for your account.
-- **Several accounts**: work and personal side by side; `Space g a` focuses on one.
+- **Several accounts**: work and personal side by side; `Space g a` focuses on one, `Space g A` (or `:signin`) signs in another, or one Google signed out of, without leaving the screen.
 - **Safe with your login**: Google's own sign-in in your browser; tokens
   live in the system keyring and are never printed.
 - **Vim keys throughout**, no arrows needed.
 
 ## Install
+
+**Privacy**: narada runs on your computer and talks only to Google and WhatsApp; there is no narada server. See the [privacy policy](PRIVACY.md) and [terms](TERMS.md).
 
 **Requirements**: Linux, a Google account (Google Chat needs a Google
 Workspace account; a personal Gmail gets mail only). Optional: `tmux` for
@@ -178,6 +180,8 @@ the command line:
 narada auth setup ~/Downloads/client_secret_*.json
 narada auth add work                  # opens Google's sign-in page
 narada auth add personal --no-chat    # a personal Gmail: mail only
+# a personal Gmail on its own (External) Cloud project, when work's client is Internal:
+narada auth setup ~/Downloads/personal_client.json --account personal
 narada service install                # background sync, notifications, agents' socket
 claude mcp add --scope user narada -- narada mcp
 narada doctor                         # checks all of it
@@ -300,7 +304,7 @@ reason shows in Sent as `◷ not sent yet · again 13:40` and goes by itself;
 **The command bar** (`:`) floats in the middle: type a few letters and the
 rest of the best match shows in grey (`→` takes it), with up to eight
 suggestions and their keys; `Tab` picks, `Enter` runs. Arguments complete
-too (`:label`, `:account`, `:go`, `:chat`, `:later`, `:react`, `:mute`,
+too (`:label`, `:account`, `:signin`, `:go`, `:chat`, `:later`, `:react`, `:mute`,
 `:set`, `:map`, `:help`); every action is a command by its name
 (`:go.inbox`), a count goes in front (`:3archive`) and from VISUAL the range
 (`:'<,'>read`). `↑` walks the history (kept across runs), `Ctrl+r` searches
@@ -406,6 +410,7 @@ compose screen works the same way (`Ctrl+s` sends the mail), in every field.
 | <kbd>Space</kbd> <kbd>g</kbd> <kbd>S</kbd> | Go to the Sent section |
 | <kbd>Space</kbd> <kbd>g</kbd> <kbd>l</kbd> | Go to the Scheduled section |
 | <kbd>Space</kbd> <kbd>g</kbd> <kbd>a</kbd> | Switch account (all, then each) |
+| <kbd>Space</kbd> <kbd>g</kbd> <kbd>A</kbd> | Add a Google account (sign in with your browser) |
 | <kbd>Space</kbd> <kbd>i</kbd> | *This message…* |
 | <kbd>Space</kbd> <kbd>i</kbd> <kbd>f</kbd> | Send the thread or the picked WhatsApp message on to someone (forward) |
 | <kbd>Space</kbd> <kbd>i</kbd> <kbd>R</kbd> | Send a failed mail or message again |
@@ -1164,7 +1169,7 @@ Every command has `--help`; the read commands take `--json`.
 | `narada sync` | Sync every account now |
 | `narada outbox` / `outbox cancel <id>` | Sends of the last week; stop one in its undo window |
 | `narada approve [id]` | Answer an agent's send that waits for you |
-| `narada auth setup <client.json>` | Install your OAuth client |
+| `narada auth setup <client.json> [--account NAME]` | Install your OAuth client; `--account` installs it for one account only (`client-NAME.json`), e.g. a personal Gmail on a personal Cloud project while work keeps its own |
 | `narada auth add <name> [--email E] [--no-chat]` | Sign in a Google account |
 | `narada auth list` / `auth remove <name>` | The accounts |
 | `narada mcp [--in-process]` | The MCP server (stdio): a pipe to the daemon when it runs, else in this process |
@@ -1262,6 +1267,7 @@ file it writes and the screen follows your theme.
 |---|---|
 | `~/.config/narada/config.toml` | Settings |
 | `~/.config/narada/client.json` | Your OAuth client (`auth setup`) |
+| `~/.config/narada/client-<account>.json` | An account's own OAuth client (`auth setup --account`), used instead of `client.json` |
 | keyring, service `narada` | Sign-in tokens (`secret-tool search service narada`); without a keyring, `~/.config/narada/tokens/` (mode 600) |
 | `~/.local/share/narada/cache.db` | The local copy (SQLite) |
 | `~/.local/share/narada/whatsapp.db` | This device's WhatsApp keys (mode 600; `whatsapp unlink` logs out) |

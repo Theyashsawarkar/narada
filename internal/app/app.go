@@ -20,7 +20,7 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
 
-const Version = "0.15.2"
+const Version = "0.16.0"
 
 type App struct {
 	Paths  config.Paths
@@ -103,7 +103,7 @@ func (a *App) Client(account string) (*google.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := google.HTTPClient(context.Background(), a.Paths.ClientFile(), a.Tokens, account, acc.Chat)
+	h, err := google.HTTPClient(context.Background(), a.Paths.AccountClientFile(account), a.Tokens, account, acc.Chat)
 	if err != nil {
 		return nil, err
 	}

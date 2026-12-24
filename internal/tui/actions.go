@@ -417,6 +417,12 @@ func (m Model) runAct(act string, count int) (tea.Model, tea.Cmd) {
 		return old("X")
 	case "account":
 		return m.nextAccount()
+	case "account.add":
+		if m.launch == "demo" {
+			m.say("the demo has made-up accounts; run narada to add yours")
+			return m, nil
+		}
+		return newAddAccount(m, m.signInAcc), nil
 	case "chat.rename":
 		if sp, ok := m.curSpace(); ok {
 			m.mode, m.input = modeRename, []rune(cli.SpaceTitle(sp))

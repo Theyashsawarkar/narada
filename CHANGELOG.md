@@ -2,8 +2,11 @@
 
 Newest first.
 
-## Unreleased
+## v0.16.0 -- 2026-12-24
 
+- **Add and switch Google accounts without leaving the screen.** `Space g A` (or `:signin`) opens the sign-in over the screen: it offers `personal` (mail only) when there is none yet, else a fresh name, `Tab` switches work ↔ personal Gmail, and `Esc` goes back to your mail; after the first sync the screen shows the new account (`Space g a` switches, as before). An account Google signed out of signs in again the same way: the red "signed out" note now says `Space g A`.
+- **Each account can have its own OAuth client.** `narada auth setup <client.json> --account NAME` (or `c` in the sign-in opened from the screen) installs a client for one account only, as `~/.config/narada/client-NAME.json`; the others keep `client.json`. So a personal Gmail can sign in through a personal (External) Cloud project while a work account keeps its Workspace (Internal) one, which Google refuses to anyone outside the organisation (`Error 403: org_internal`).
+- **A privacy policy and terms**, on the site (privacy.html, terms.html) and in the repository (PRIVACY.md, TERMS.md), for Google's OAuth consent screen.
 - **WhatsApp: Office files arrive as Office files.** An .xlsx, .docx or .pptx is a zip inside, so it went out as `application/zip` and WhatsApp offered to open it in a browser; when sniffing finds only a container (zip, octet-stream, plain text) the file's extension now decides the type (.xlsx, .docx, .pptx, .xls, .doc, .csv, then the system's table).
 
 ## v0.15.2 -- 2026-12-07

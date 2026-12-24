@@ -50,7 +50,7 @@ Usage:
   narada sync                     sync every account now
   narada outbox                   sends of the last week (cancel <id> stops one)
   narada approve [id]             answer an agent's send that waits for you
-  narada auth setup <client.json> install the OAuth client from the Cloud console
+  narada auth setup <client.json> install the OAuth client (--account NAME: for one account only)
   narada auth add <name>          sign in a Google account (--no-chat for a personal Gmail)
   narada auth list|remove <name>  the accounts
   narada mcp                      the MCP server for Claude Code and other agents

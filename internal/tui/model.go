@@ -2327,7 +2327,7 @@ func (m Model) actKey(s string) (tea.Model, tea.Cmd) {
 				m.say("account " + m.accounts[m.acct])
 			}
 		} else {
-			m.say("only one account (narada auth add <name> adds another)")
+			m.say("only one account (Space g A adds another)")
 		}
 	case "R":
 		if m.wa && m.pickingMsg() {
