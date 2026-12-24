@@ -2,6 +2,11 @@
 
 Newest first.
 
+## v0.16.1 -- 2026-12-24
+
+- **Subjects arrive exactly as written.** A subject with a character outside plain ASCII (an en dash, an emoji, Hindi) was sent as encoded chunks cut every 45 bytes, even inside an English word, and Gmail shows a space at such a cut ("FacultyDek ho"). English words now stay plain and only the other words are encoded, folded at spaces; checked against Gmail itself.
+- **An agent's draft or send lists its attachments.** The preview a mail tool returns said `Attached:` with no name for a file given by its path.
+
 ## v0.16.0 -- 2026-12-24
 
 - **Add and switch Google accounts without leaving the screen.** `Space g A` (or `:signin`) opens the sign-in over the screen: it offers `personal` (mail only) when there is none yet, else a fresh name, `Tab` switches work ↔ personal Gmail, and `Esc` goes back to your mail; after the first sync the screen shows the new account (`Space g a` switches, as before). An account Google signed out of signs in again the same way: the red "signed out" note now says `Space g A`.
