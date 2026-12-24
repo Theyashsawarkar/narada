@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v0.16.2 -- 2026-12-24
+
+- **Mail goes out under your name.** narada sent from the bare address, so many inboxes showed `theyashsawarkar@gmail.com` instead of a name. The From line now carries the name Gmail sends as (Settings → Accounts → "Send mail as"), else your Google profile name: `"Yash Sawarkar" <you@gmail.com>`.
+
 ## v0.16.1 -- 2026-12-24
 
 - **Subjects arrive exactly as written.** A subject with a character outside plain ASCII (an en dash, an emoji, Hindi) was sent as encoded chunks cut every 45 bytes, even inside an English word, and Gmail shows a space at such a cut ("FacultyDek ho"). English words now stay plain and only the other words are encoded, folded at spaces; checked against Gmail itself.

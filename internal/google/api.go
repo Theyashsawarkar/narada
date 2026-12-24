@@ -549,6 +549,47 @@ func (c *Client) Signature(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+// SenderName is the display name of the default send-as address (Gmail's
+// "Send mail as" setting), "" when none is set.
+func (c *Client) SenderName(ctx context.Context) (string, error) {
+	var r struct {
+		SendAs []struct {
+			IsDefault   bool   `json:"isDefault"`
+			DisplayName string `json:"displayName"`
+		} `json:"sendAs"`
+	}
+	if err := c.do(ctx, "GET", c.gmail+"/users/me/settings/sendAs", nil, &r); err != nil {
+		return "", err
+	}
+	for _, s := range r.SendAs {
+		if s.IsDefault && s.DisplayName != "" {
+			return s.DisplayName, nil
+		}
+	}
+	// none set (Gmail then signs with your Google name): ask People for it;
+	// the sign-in's "profile" scope covers it, and without it there's no name
+	var p struct {
+		Names []struct {
+			DisplayName string `json:"displayName"`
+			Metadata    struct {
+				Primary bool `json:"primary"`
+			} `json:"metadata"`
+		} `json:"names"`
+	}
+	if err := c.do(ctx, "GET", c.ppl+"/people/me?personFields=names", nil, &p); err != nil {
+		return "", nil
+	}
+	for _, n := range p.Names {
+		if n.Metadata.Primary {
+			return n.DisplayName, nil
+		}
+	}
+	if len(p.Names) > 0 {
+		return p.Names[0].DisplayName, nil
+	}
+	return "", nil
+}
+
 // ThreadsTotal is how many threads the mailbox holds.
 func (c *Client) ThreadsTotal(ctx context.Context) (int, error) {
 	var p struct {

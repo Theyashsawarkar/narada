@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -621,7 +622,7 @@ func (a *App) deliver(ctx context.Context, it store.OutboxItem, mine func() bool
 		id = got
 	}
 	if id == "" {
-		raw, err := mime.Build(mime.Draft{From: acc.Email, To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
+		raw, err := mime.Build(mime.Draft{From: a.fromHeader(ctx, c, acc.Email), To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
 			InReplyTo: out.InReplyTo, References: out.References, Files: files, MessageID: out.MessageID})
 		if err != nil {
 			return "", permanent(err)
@@ -668,7 +669,7 @@ func (a *App) SaveDraft(ctx context.Context, account string, out store.Outgoing)
 	if err != nil {
 		return "", err
 	}
-	raw, err := mime.Build(mime.Draft{From: acc.Email, To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
+	raw, err := mime.Build(mime.Draft{From: a.fromHeader(ctx, c, acc.Email), To: out.To, Cc: out.Cc, Bcc: out.Bcc, Subject: out.Subject, Body: out.Body, HTML: out.HTML,
 		InReplyTo: out.InReplyTo, References: out.References, Files: files})
 	if err != nil {
 		return "", err
@@ -835,4 +836,31 @@ func (a *App) notifySending(id int64, kind string, out store.Outgoing, at time.T
 			Notify("narada: cancelled", strings.ToUpper(note[:1])+note[1:]+".")
 		}
 	}
+}
+
+// fromHeader is the From of a mail: "Name <address>" with the name Gmail
+// sends as (its "Send mail as" setting), so recipients see a name and not a
+// bare address; just the address when Gmail has none or can't say. Asked
+// once per address while narada runs.
+func (a *App) fromHeader(ctx context.Context, c *google.Client, email string) string {
+	a.senderMu.Lock()
+	name, ok := a.senderNames[email]
+	a.senderMu.Unlock()
+	if !ok {
+		n, err := c.SenderName(ctx)
+		if err != nil {
+			return email // try again next time; the mail still goes
+		}
+		name = n
+		a.senderMu.Lock()
+		if a.senderNames == nil {
+			a.senderNames = map[string]string{}
+		}
+		a.senderNames[email] = name
+		a.senderMu.Unlock()
+	}
+	if strings.TrimSpace(name) == "" {
+		return email
+	}
+	return (&mail.Address{Name: name, Address: email}).String()
 }
