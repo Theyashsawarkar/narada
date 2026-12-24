@@ -613,3 +613,21 @@ func TestChatMessageActions(t *testing.T) {
 		t.Fatalf("older: %d %v", n, err)
 	}
 }
+
+// A mail goes out from "Name <address>" with Gmail's send-as name, so
+// recipients see a name; with no name set, from the bare address.
+func TestFromCarriesSendAsName(t *testing.T) {
+	a, g := setup(t)
+	ctx := context.Background()
+	a.SyncAll(ctx)
+	g.SendAs = "Asha Verma"
+	if _, err := a.Queue("work", "mail", store.Outgoing{To: []string{"x@example.com"}, Subject: "hello", Body: "b"}, OriginYou); err != nil {
+		t.Fatal(err)
+	}
+	if done := a.DeliverDue(ctx); len(done) != 1 || done[0].Status != store.StatusSent {
+		t.Fatalf("deliver: %+v", done)
+	}
+	if len(g.Sent) != 1 || !strings.Contains(g.Sent[0], "From: \"Asha Verma\" <you@example.com>") {
+		t.Fatalf("sent: %q", g.Sent)
+	}
+}

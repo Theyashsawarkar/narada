@@ -20,9 +20,12 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
 
-const Version = "0.16.1"
+const Version = "0.16.2"
 
 type App struct {
+	senderMu    sync.Mutex
+	senderNames map[string]string // address → Gmail's send-as name (fromHeader)
+
 	Paths  config.Paths
 	Config config.Config
 	Store  *store.Store

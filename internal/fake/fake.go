@@ -61,6 +61,7 @@ type Space struct {
 type Server struct {
 	mu       sync.Mutex
 	Email    string
+	SendAs   string // the send-as display name ("" = none set)
 	Me       string // chat user, users/1
 	history  int
 	nextID   int
@@ -794,7 +795,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		write(w, map[string]any{"messages": out})
 	case p == "/gmail/v1/users/me/settings/sendAs":
-		write(w, map[string]any{"sendAs": []map[string]any{{"sendAsEmail": s.Email, "isDefault": true,
+		write(w, map[string]any{"sendAs": []map[string]any{{"sendAsEmail": s.Email, "isDefault": true, "displayName": s.SendAs,
 			"signature": "<div>Your Name<br>Example Corp · <a href=\"https://example.com\">example.com</a></div>"}}})
 	case p == "/people/v1/people:searchDirectoryPeople":
 		q := strings.ToLower(q.Get("query"))
