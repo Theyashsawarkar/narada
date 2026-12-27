@@ -2,6 +2,10 @@
 
 Newest first.
 
+## Unreleased
+
+- **A stop takes a moment, not 10 to 20 seconds.** Newer agents (MCP 2026-07) keep one request, `subscriptions/listen`, open for as long as they're connected. It was counted as a call still running, so every stop, and with it every shutdown of the laptop, waited for it until its limit.
+
 ## v0.16.2 -- 2026-12-24
 
 - **Mail goes out under your name.** narada sent from the bare address, so many inboxes showed `theyashsawarkar@gmail.com` instead of a name. The From line now carries the name Gmail sends as (Settings → Accounts → "Send mail as"), else your Google profile name: `"Yash Sawarkar" <you@gmail.com>`.

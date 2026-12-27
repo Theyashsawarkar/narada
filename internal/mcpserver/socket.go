@@ -285,6 +285,12 @@ func notRun(id string) []byte {
 	return append(b, '\n')
 }
 
+// listenMethod is the request a newer MCP client (protocol 2026-07) keeps open
+// for as long as it's connected, to hear about changes. It never gets its
+// answer: counted as a running call it held up every stop, and so every
+// shutdown, for 10 to 20 s.
+const listenMethod = "subscriptions/listen"
+
 // sessionReader is what the MCP server reads: the agent's lines, each
 // request counted as running until its answer goes out. When the agent's
 // side ends it waits for those answers before saying EOF, so a
@@ -298,7 +304,7 @@ func (r *sessionReader) Read(p []byte) (int, error) {
 		line, err := s.br.ReadBytes('\n')
 		if len(line) > 0 {
 			id, method := lineID(line)
-			if id != "" && method != "" {
+			if id != "" && method != "" && method != listenMethod {
 				s.mu.Lock()
 				if s.draining {
 					s.mu.Unlock()

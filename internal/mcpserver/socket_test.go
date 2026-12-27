@@ -500,3 +500,25 @@ func TestKickWakesTheDaemon(t *testing.T) {
 		t.Errorf("sent %d", len(g.Sent))
 	}
 }
+
+// A client that keeps subscriptions/listen open (it never gets an answer)
+// must not hold up a stop: every shutdown waited 10 to 20 s for it.
+func TestListenDoesNotHoldUpAStop(t *testing.T) {
+	a, _ := testApp(t)
+	path := shortSocket(t)
+	d := serve(t, a, path)
+	c, _, reply := dialHello(t, path, pranaliHello("agent", "/"), true)
+	if !strings.Contains(reply, `"ok":true`) {
+		t.Fatal(reply)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte(`{"jsonrpc":"2.0","id":"listen:0","method":"subscriptions/listen","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"1"},"io.modelcontextprotocol/clientCapabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}},"extensions":{"io.modelcontextprotocol/tasks":{}}}},"notifications":{"toolsListChanged":true}}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	d.stop()
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the stop took %s", took)
+	}
+}
