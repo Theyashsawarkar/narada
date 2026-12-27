@@ -1,0 +1,26 @@
+# What a release of narada must pass (the nikasha skill). The tests use throwaway folders and made-up data.
+
+[[check]]
+name = "vet, format, shell scripts"
+run = "go vet ./... && test -z \"$(gofmt -l .)\" && shellcheck -S warning narada.tmux install.sh scripts/narada-run"
+quick = true
+
+[[check]]
+name = "tests"
+run = "go test ./..."
+quick = true
+timeout = 300
+
+[[check]]
+name = "website is up to date"
+run = "python3 scripts/build-site.py --check"
+quick = true
+
+[[measure]]
+name = "narada --version"
+run = "make -s build >/dev/null && python3 -c \"import subprocess,time; t=time.time(); subprocess.run(['bin/narada','--version'],check=True,stdout=subprocess.DEVNULL); print(round((time.time()-t)*1000))\""
+unit = "ms"
+runs = 7
+max = 300
+worse = 30
+noise = 30
