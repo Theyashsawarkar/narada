@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -221,6 +222,13 @@ func (c *WhatsAppConn) SendFile(ctx context.Context, chat string, f whatsapp.Fil
 	w.Sent = append(w.Sent, m)
 	w.receipts(chat, m.ID)
 	return m.ID, md, nil
+}
+
+// Done is what went out so far (Did), safe while more is on its way.
+func (w *WhatsApp) Done() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.Did)
 }
 
 // receipts plays delivered and read for a sent message (w.mu held).

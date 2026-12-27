@@ -106,14 +106,20 @@ func TestStatusesSendNoPresence(t *testing.T) {
 	if !m.isStatus() {
 		t.Fatal("no status open")
 	}
-	before := len(w.Did)
+	// The chat it opened with was watched, in the background: that one may still be on its way.
+	for end := time.Now().Add(5 * time.Second); !slices.Contains(w.Done(), "watch 919800000002@s.whatsapp.net"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the chat it opened with was never watched: %q", w.Done())
+		}
+	}
+	before := len(w.Done())
 	m.watched = nil
 	m.waHere()
 	m.waTyping(false)
 	m.waTyping(true)
 	m.a.DeliverDue(context.Background())
 	time.Sleep(300 * time.Millisecond)
-	if did := w.Did[before:]; len(did) > 0 {
+	if did := w.Done()[before:]; len(did) > 0 {
 		t.Fatalf("presence went out while looking at statuses: %q", did)
 	}
 }
