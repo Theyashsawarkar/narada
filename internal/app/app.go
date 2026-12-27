@@ -20,7 +20,7 @@ import (
 	"github.com/Theyashsawarkar/narada/internal/store"
 )
 
-const Version = "0.16.2"
+const Version = "0.16.3"
 
 type App struct {
 	senderMu    sync.Mutex

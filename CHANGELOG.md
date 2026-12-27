@@ -2,7 +2,7 @@
 
 Newest first.
 
-## Unreleased
+## v0.16.3 -- 2026-12-27
 
 - **A stop takes a moment, not 10 to 20 seconds.** Newer agents (MCP 2026-07) keep one request, `subscriptions/listen`, open for as long as they're connected. It was counted as a call still running, so every stop, and with it every shutdown of the laptop, waited for it until its limit.
 
