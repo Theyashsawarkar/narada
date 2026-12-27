@@ -90,7 +90,9 @@ func InstallService() error {
 	if err := os.WriteFile(SocketPath(), []byte(SocketUnit), 0o644); err != nil {
 		return err
 	}
-	_ = exec.Command("systemctl", "--user", "stop", "narada.service").Run() // not there yet on a first install
+	// Together: with the socket left open, an agent's next call starts the daemon again at once, and the socket can't
+	// be restarted under it. (Not there yet on a first install.)
+	_ = exec.Command("systemctl", "--user", "stop", "narada-mcp.socket", "narada.service").Run()
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", "narada-mcp.socket", "narada.service"},
 		{"restart", "narada-mcp.socket"}, {"start", "narada.service"}} {
 		if out, err := exec.Command("systemctl", append([]string{"--user"}, args...)...).CombinedOutput(); err != nil {
