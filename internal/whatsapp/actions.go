@@ -23,7 +23,8 @@ func (cl *Client) Edit(ctx context.Context, chat, id, text string) error {
 	if err != nil {
 		return fmt.Errorf("%q is not a WhatsApp chat: %w", chat, err)
 	}
-	_, err = cl.c.SendMessage(ctx, to, cl.c.BuildEdit(to, id, &waE2E.Message{Conversation: proto.String(text)}))
+	text, tagged := cl.tags(ctx, to, text)
+	_, err = cl.c.SendMessage(ctx, to, cl.c.BuildEdit(to, id, outgoing(chat, text, tagged, nil)))
 	return err
 }
 

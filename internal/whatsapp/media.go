@@ -234,14 +234,8 @@ func (cl *Client) SendFile(ctx context.Context, chat string, f File, quote *Mess
 	if err != nil {
 		return "", nil, fmt.Errorf("uploading %s: %w", name, err)
 	}
-	var ci *waE2E.ContextInfo
-	if quote != nil {
-		ci = &waE2E.ContextInfo{StanzaID: proto.String(quote.ID), Participant: proto.String(quote.Sender),
-			QuotedMessage: &waE2E.Message{Conversation: proto.String(quote.Text)}}
-		if quote.Chat != "" && quote.Chat != chat {
-			ci.RemoteJID = proto.String(quote.Chat) // replying privately to a group's message
-		}
-	}
+	caption, tagged := cl.captionTags(ctx, to, kind, f.Caption)
+	ci := contextFor(chat, tagged, quote)
 	if exp := cl.expiration(chat); exp > 0 {
 		if ci == nil {
 			ci = &waE2E.ContextInfo{}
@@ -252,13 +246,13 @@ func (cl *Client) SendFile(ctx context.Context, chat string, f File, quote *Mess
 	msg := &waE2E.Message{}
 	switch kind {
 	case "image":
-		msg.ImageMessage = &waE2E.ImageMessage{Caption: optional(f.Caption), Mimetype: proto.String(mime), URL: &up.URL, DirectPath: &up.DirectPath,
+		msg.ImageMessage = &waE2E.ImageMessage{Caption: optional(caption), Mimetype: proto.String(mime), URL: &up.URL, DirectPath: &up.DirectPath,
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci}
 	case "sticker":
 		msg.StickerMessage = &waE2E.StickerMessage{Mimetype: proto.String("image/webp"), URL: &up.URL, DirectPath: &up.DirectPath,
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci}
 	case "gif", "video":
-		msg.VideoMessage = &waE2E.VideoMessage{Caption: optional(f.Caption), Mimetype: proto.String(mime), URL: &up.URL, DirectPath: &up.DirectPath,
+		msg.VideoMessage = &waE2E.VideoMessage{Caption: optional(caption), Mimetype: proto.String(mime), URL: &up.URL, DirectPath: &up.DirectPath,
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci,
 			GifPlayback: proto.Bool(kind == "gif")}
 	case "audio", "voice":
@@ -266,7 +260,7 @@ func (cl *Client) SendFile(ctx context.Context, chat string, f File, quote *Mess
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci,
 			PTT: proto.Bool(kind == "voice")}
 	default:
-		msg.DocumentMessage = &waE2E.DocumentMessage{Caption: optional(f.Caption), Mimetype: proto.String(firstNonEmpty(mime, "application/octet-stream")),
+		msg.DocumentMessage = &waE2E.DocumentMessage{Caption: optional(caption), Mimetype: proto.String(firstNonEmpty(mime, "application/octet-stream")),
 			FileName: proto.String(name), Title: proto.String(name), URL: &up.URL, DirectPath: &up.DirectPath,
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci}
 		kind = "document"
@@ -281,6 +275,14 @@ func (cl *Client) SendFile(ctx context.Context, chat string, f File, quote *Mess
 		sent.Name = name
 	}
 	return resp.ID, sent, nil
+}
+
+// captionTags is tags for a file's caption; audio and stickers carry none.
+func (cl *Client) captionTags(ctx context.Context, to types.JID, kind, caption string) (string, []string) {
+	if kind == "audio" || kind == "voice" || kind == "sticker" {
+		return "", nil
+	}
+	return cl.tags(ctx, to, caption)
 }
 
 // isOggOpus: the file is already what WhatsApp plays as a voice note.

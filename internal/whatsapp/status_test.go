@@ -85,7 +85,7 @@ func TestLogCap(t *testing.T) {
 // A reply to a status names the status chat in its quote, so WhatsApp
 // shows it as an answer to that status.
 func TestStatusReplyQuote(t *testing.T) {
-	msg := outgoing("919800000002@s.whatsapp.net", "Wow", &Message{ID: "S1", Chat: StatusChat, Sender: "919800000002@s.whatsapp.net", Text: "At the top!"})
+	msg := outgoing("919800000002@s.whatsapp.net", "Wow", nil, &Message{ID: "S1", Chat: StatusChat, Sender: "919800000002@s.whatsapp.net", Text: "At the top!"})
 	ci := msg.GetExtendedTextMessage().GetContextInfo()
 	if ci.GetStanzaID() != "S1" || ci.GetRemoteJID() != StatusChat || ci.GetParticipant() != "919800000002@s.whatsapp.net" || ci.GetQuotedMessage().GetConversation() != "At the top!" {
 		t.Fatalf("context: %+v", ci)

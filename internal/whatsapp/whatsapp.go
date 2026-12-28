@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -331,7 +332,8 @@ func (cl *Client) Send(ctx context.Context, chat, text string, quote *Message) (
 	if err != nil {
 		return "", fmt.Errorf("%q is not a WhatsApp chat: %w", chat, err)
 	}
-	msg := outgoing(chat, text, quote)
+	text, tagged := cl.tags(ctx, to, text)
+	msg := outgoing(chat, text, tagged, quote)
 	if chat == StatusChat && msg.ExtendedTextMessage == nil {
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text)}} // statuses are never plain
 	}
@@ -802,7 +804,7 @@ func (cl *Client) convert(ctx context.Context, e *events.Message) (Message, bool
 			return m, true
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
 			m.ID, m.Edit = pm.GetKey().GetID(), true
-			m.Text = Text(pm.GetEditedMessage())
+			m.Text = cl.mentions(ctx, Text(pm.GetEditedMessage()), contextInfo(pm.GetEditedMessage()).GetMentionedJID())
 			return m, m.Text != ""
 		case waE2E.ProtocolMessage_EPHEMERAL_SETTING:
 			secs := int(pm.GetEphemeralExpiration())
@@ -842,20 +844,92 @@ func (cl *Client) convert(ctx context.Context, e *events.Message) (Message, bool
 // or a link (ops@…, example.com/@…) isn't one.
 var reMention = regexp.MustCompile(`(?:^|[\s(\[{"'“‘«])@(\d{7,15})\b`)
 
-// outgoing is the message Send sends: plain text, or (to tag people or
-// quote a message) an extended text whose context names them, so an
-// "@<phone number>" in the text is a real tag that notifies that person.
-func outgoing(chat, text string, quote *Message) *waE2E.Message {
+// tags finds the people tagged in a message to chat and returns the text and
+// their JIDs as that chat needs them. Most groups now know their members by a
+// hidden id: there a tag by phone number is only text, and notifies nobody.
+func (cl *Client) tags(ctx context.Context, chat types.JID, text string) (string, []string) {
+	if !reMention.MatchString(text) {
+		return text, nil
+	}
+	if chat.Server != types.GroupServer {
+		return tagAs(text, nil)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	info, err := cl.c.GetGroupInfo(ctx, chat)
+	if err != nil {
+		cl.note("tags in %s: asking for its members failed, tagging by phone number: %v", chat, err)
+		return tagAs(text, nil)
+	}
+	hidden := hiddenIDs(info)
+	if hidden != nil && cl.c.Store.LIDs != nil { // a member listed without their number
+		for _, m := range reMention.FindAllStringSubmatch(text, -1) {
+			if hidden[m[1]] == "" {
+				if lid, err := cl.c.Store.LIDs.GetLIDForPN(ctx, types.NewJID(m[1], types.DefaultUserServer)); err == nil && !lid.IsEmpty() {
+					hidden[m[1]] = lid.User
+				}
+			}
+		}
+	}
+	return tagAs(text, hidden)
+}
+
+// hiddenIDs is each member's hidden id by phone number (and by itself: a tag
+// can be written with it), in a group that uses them; nil in one that still
+// uses phone numbers.
+func hiddenIDs(info *types.GroupInfo) map[string]string {
+	if info.AddressingMode != types.AddressingModeLID {
+		return nil
+	}
+	out := map[string]string{}
+	for _, p := range info.Participants {
+		lid := p.LID
+		if lid.IsEmpty() && p.JID.Server == types.HiddenUserServer {
+			lid = p.JID
+		}
+		if lid.IsEmpty() {
+			continue
+		}
+		out[lid.User] = lid.User
+		if !p.PhoneNumber.IsEmpty() {
+			out[p.PhoneNumber.User] = lid.User
+		}
+	}
+	return out
+}
+
+// tagAs lists the people tagged in text, each once: by hidden id (in the text
+// too) when hidden knows the number, else by the number itself.
+func tagAs(text string, hidden map[string]string) (string, []string) {
 	var tagged []string
-	seen := map[string]bool{}
 	for _, m := range reMention.FindAllStringSubmatch(text, -1) {
-		if jid := m[1] + "@" + types.DefaultUserServer; !seen[jid] {
-			seen[jid] = true
+		jid := m[1] + "@" + types.DefaultUserServer
+		if id := hidden[m[1]]; id != "" {
+			text = replaceTag(text, m[1], id)
+			jid = id + "@" + types.HiddenUserServer
+		}
+		if !slices.Contains(tagged, jid) {
 			tagged = append(tagged, jid)
 		}
 	}
-	if quote == nil && len(tagged) == 0 {
+	return text, tagged
+}
+
+// outgoing is the message Send sends: plain text, or (to tag people or
+// quote a message) an extended text whose context names them.
+func outgoing(chat, text string, tagged []string, quote *Message) *waE2E.Message {
+	ci := contextFor(chat, tagged, quote)
+	if ci == nil {
 		return &waE2E.Message{Conversation: proto.String(text)}
+	}
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ci}}
+}
+
+// contextFor names the people a message (or a file's caption) tags, so it
+// notifies them, and the message it replies to. Nil when it does neither.
+func contextFor(chat string, tagged []string, quote *Message) *waE2E.ContextInfo {
+	if quote == nil && len(tagged) == 0 {
+		return nil
 	}
 	ci := &waE2E.ContextInfo{MentionedJID: tagged}
 	if quote != nil {
@@ -866,7 +940,7 @@ func outgoing(chat, text string, quote *Message) *waE2E.Message {
 			ci.RemoteJID = proto.String(quote.Chat) // replying privately to a group's message
 		}
 	}
-	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ci}}
+	return ci
 }
 
 // mentions turns the "@1234…" WhatsApp puts in the text for each person
