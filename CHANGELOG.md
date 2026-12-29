@@ -5,6 +5,7 @@ Newest first.
 ## Unreleased
 
 - **WhatsApp tags reach the person.** A tag in a file's caption, and in an edited message, was only text: nobody was notified. And most groups now know their members by a hidden id, where a tag by phone number does nothing. narada now asks the group how it names its members and tags each person that way; you still write `@` and the phone number. An edit that arrives with a tag shows the person's name, not a hidden id.
+- **An agent's "@Name" is a real tag.** An agent that wrote `@Asha` in a group sent plain text that notified nobody, and nothing said so. narada now finds the member by name and tags them; when nobody or several members fit, it doesn't send and tells the agent.
 - An update no longer leaves the agents' socket closed: the installer stopped the daemon but not its socket, so an agent's call at that moment started it again and the socket could not be restarted.
 
 ## v0.16.3 -- 2026-12-27

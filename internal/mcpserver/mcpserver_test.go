@@ -223,6 +223,10 @@ func TestWhatsAppTools(t *testing.T) {
 	if out != "Sent." || len(w.Sent) != 1 || w.Sent[0].Quoted != "H3" || w.Sent[0].Chat != "919800000001@s.whatsapp.net" {
 		t.Fatalf("whatsapp_send: %q %+v", out, w.Sent)
 	}
+	// "@Name" in a group is a tag, or the message doesn't go
+	if out = call(t, cs, "whatsapp_send", map[string]any{"to": "trek", "text": "@Asha look"}); !strings.Contains(out, "nobody called") || len(w.Sent) != 1 {
+		t.Fatalf("a tag that reaches nobody was sent: %q %+v", out, w.Sent)
+	}
 	// with files: each its own message, the text the first one's caption,
 	// sent under your file's name
 	dir := t.TempDir()
@@ -238,12 +242,12 @@ func TestWhatsAppTools(t *testing.T) {
 			}
 		}
 	}()
-	out = call(t, cs, "whatsapp_send", map[string]any{"to": "trek", "text": "The plan", "attachments": []string{pdf, photo}})
+	out = call(t, cs, "whatsapp_send", map[string]any{"to": "trek", "text": "@Sneha The plan", "attachments": []string{pdf, photo}})
 	if out != "Sent." || len(w.Sent) != 3 {
 		t.Fatalf("whatsapp_send with files: %q, %d sent", out, len(w.Sent))
 	}
 	doc, img := w.Sent[1], w.Sent[2]
-	if doc.Media == nil || doc.Media.Name != "Phase 1 Flow.pdf" || doc.Text != "The plan" || doc.Chat != "120363000000000001@g.us" {
+	if doc.Media == nil || doc.Media.Name != "Phase 1 Flow.pdf" || doc.Text != "@919800000003 The plan" || doc.Chat != "120363000000000001@g.us" {
 		t.Fatalf("the PDF went as %+v (%+v)", doc, doc.Media)
 	}
 	if img.Media == nil || img.Media.Kind != "image" || img.Text != "" {
